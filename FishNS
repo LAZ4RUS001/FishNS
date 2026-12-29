@@ -1,0 +1,2566 @@
+-- AutoFishing_NativeSoutherner.lua
+local env = (getgenv and getgenv()) or _G
+if type(env.SpinachAutoFishCleanup) == "function" then
+	pcall(env.SpinachAutoFishCleanup)
+	env.SpinachAutoFishCleanup = nil
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Remotes = require(Shared:WaitForChild("Remotes"))
+local CastRules = require(Shared:WaitForChild("CastRules"))
+local ReelSim = require(Shared:WaitForChild("ReelSim"))
+local Text = require(Shared:WaitForChild("Text"))
+local FishConfig = require(Shared:WaitForChild("Config"):WaitForChild("Fish"))
+local FishIcons = require(Shared:WaitForChild("Config"):WaitForChild("FishIcons"))
+local FishMath = require(Shared:WaitForChild("FishMath"))
+
+local CastLine = Remotes.get("CastLine")
+local HookFish = Remotes.get("HookFish")
+local MinigameResult = Remotes.get("MinigameResult")
+local CancelCast = Remotes.get("CancelCast")
+local FishingEvent = Remotes.get("FishingEvent")
+local ReleaseHeldFish = Remotes.get("ReleaseHeldFish")
+local FishBucket = Remotes.get("FishBucket")
+local BoatCrate = Remotes.get("BoatCrate")
+local HoldChoice = Remotes.get("HoldChoice")
+local TakeOutFish = Remotes.get("TakeOutFish")
+local StoreView = Remotes.get("StoreView")
+
+-- Background Anti-Report (blocks client telemetry/integrity remotes)
+local BlockedReportNames = {
+	ClientReport = true,
+	ErrTrace = true,
+	TimeoutTrace = true,
+	PerfReport = true,
+	PerfLog = true,
+	LoadNote = true,
+	SoundFail = true,
+	ChipCapNote = true,
+}
+
+env.SpinachAntiReportActive = true
+if not env.SpinachAntiReportHooked then
+	env.SpinachAntiReportHooked = true
+	pcall(function()
+		if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+			local oldNamecall
+			oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+				if env.SpinachAntiReportActive and typeof(self) == "Instance" then
+					local method = getnamecallmethod()
+					if (method == "FireServer" or method == "InvokeServer") and BlockedReportNames[self.Name] then
+						return nil
+					end
+				end
+				return oldNamecall(self, ...)
+			end)
+		elseif type(hookfunction) == "function" then
+			local sampleRE = Instance.new("RemoteEvent")
+			local oldFire
+			oldFire = hookfunction(sampleRE.FireServer, function(self, ...)
+				if env.SpinachAntiReportActive and typeof(self) == "Instance" and BlockedReportNames[self.Name] then
+					return nil
+				end
+				return oldFire(self, ...)
+			end)
+			sampleRE:Destroy()
+		end
+	end)
+end
+
+local State = {
+	Enabled = false,
+	Running = false,
+	Destroyed = false,
+	CaughtCount = 0,
+	KeptCount = 0,
+	ReleasedCount = 0,
+	KeptValue = 0,
+	ReleasedValue = 0,
+	SessionStartClock = os.clock(),
+	SessionStartTime = os.time(),
+	AutoActiveSeconds = 0,
+	LastAutoTick = nil,
+	KeptBySpecies = {},
+	ReleasedBySpecies = {},
+	Buckets15m = {},
+	CounterTab = "Kept", -- "Kept" | "Released"
+	StatusText = "พร้อมตกปลา",
+	ActiveCastId = nil,
+	BiteSignal = false,
+	LastCaughtFish = nil,
+	LastCaughtGreat = false,
+	CaughtEventSeq = 0,
+	Tab = "Normal", -- "Normal" | "Advanced"
+	AdvMode = "Add", -- "Add" | "Hunt"
+	SearchQuery = "",
+	ShowCounter = false,
+	FilterEnabled = true,
+	MinPrice = 100,
+	MinWeight = 0, -- 0 = ปิด
+	AlwaysKeep = {
+		Gold = true,
+		Rainbow = true,
+		New = true,
+		Legend = true,
+	},
+	BigFishModes = {
+		Tie = true,
+		Swap = false,
+		Release = false,
+	},
+	FullToCrate = true,
+	AutoCleanCrate = false,
+	CrateCleanMinPrice = 100,
+	CleaningCrate = false,
+	SelectedSpecies = {}, -- [speciesKey] = true
+}
+
+local Connections = {}
+
+local CONFIG_FILE = "SpinachAutoFish_NativeSoutherner.json"
+
+local function saveConfig()
+	if type(writefile) ~= "function" then
+		return
+	end
+	pcall(function()
+		local payload = {
+			Tab = State.Tab,
+			AdvMode = State.AdvMode,
+			FilterEnabled = State.FilterEnabled,
+			MinPrice = State.MinPrice,
+			MinWeight = State.MinWeight,
+			AlwaysKeep = State.AlwaysKeep,
+			BigFishModes = State.BigFishModes,
+			FullToCrate = State.FullToCrate,
+			AutoCleanCrate = State.AutoCleanCrate,
+			CrateCleanMinPrice = State.CrateCleanMinPrice,
+			SelectedSpecies = State.SelectedSpecies,
+		}
+		writefile(CONFIG_FILE, HttpService:JSONEncode(payload))
+	end)
+end
+
+local function loadConfig()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then
+		return
+	end
+	pcall(function()
+		if not isfile(CONFIG_FILE) then
+			return
+		end
+		local raw = readfile(CONFIG_FILE)
+		local data = HttpService:JSONDecode(raw)
+		if type(data) ~= "table" then
+			return
+		end
+		if data.Tab == "Normal" or data.Tab == "Advanced" then
+			State.Tab = data.Tab
+		end
+		if data.AdvMode == "Add" or data.AdvMode == "Hunt" then
+			State.AdvMode = data.AdvMode
+		end
+		if type(data.FilterEnabled) == "boolean" then
+			State.FilterEnabled = data.FilterEnabled
+		end
+		if type(data.MinPrice) == "number" then
+			State.MinPrice = math.max(0, data.MinPrice)
+		end
+		if type(data.MinWeight) == "number" then
+			State.MinWeight = math.max(0, data.MinWeight)
+		end
+		if type(data.FullToCrate) == "boolean" then
+			State.FullToCrate = data.FullToCrate
+		end
+		if type(data.AutoCleanCrate) == "boolean" then
+			State.AutoCleanCrate = data.AutoCleanCrate
+		end
+		if type(data.CrateCleanMinPrice) == "number" then
+			State.CrateCleanMinPrice = math.max(0, data.CrateCleanMinPrice)
+		end
+		if type(data.AlwaysKeep) == "table" then
+			for k, v in pairs(data.AlwaysKeep) do
+				if State.AlwaysKeep[k] ~= nil and type(v) == "boolean" then
+					State.AlwaysKeep[k] = v
+				end
+			end
+		end
+		if type(data.BigFishModes) == "table" then
+			for k, v in pairs(data.BigFishModes) do
+				if State.BigFishModes[k] ~= nil and type(v) == "boolean" then
+					State.BigFishModes[k] = v
+				end
+			end
+		end
+		if type(data.SelectedSpecies) == "table" then
+			for k, v in pairs(data.SelectedSpecies) do
+				if v == true then
+					State.SelectedSpecies[k] = true
+				end
+			end
+		end
+	end)
+end
+
+loadConfig()
+
+local oldGui = CoreGui:FindFirstChild("SpinachAutoFishUI")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "SpinachAutoFishUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = CoreGui
+
+local function addCorner(parent, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius)
+	c.Parent = parent
+	return c
+end
+
+local function addStroke(parent, color, thickness)
+	local s = Instance.new("UIStroke")
+	s.Color = color
+	s.Thickness = thickness or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = parent
+	return s
+end
+
+-- Main Window
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(424, 622)
+Main.Position = UDim2.new(0.03, 0, 0.08, 0)
+Main.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Draggable = true
+Main.Parent = ScreenGui
+addCorner(Main, 14)
+local MainStroke = addStroke(Main, Color3.fromRGB(64, 78, 96), 1.2)
+local MainStrokeGrad = Instance.new("UIGradient")
+MainStrokeGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(56, 200, 130)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(48, 62, 82)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(56, 200, 130)),
+})
+MainStrokeGrad.Rotation = 35
+MainStrokeGrad.Parent = MainStroke
+
+-- Header
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 46)
+Header.BackgroundColor3 = Color3.fromRGB(20, 24, 32)
+Header.BorderSizePixel = 0
+Header.Parent = Main
+addCorner(Header, 14)
+
+local HeaderBottomCover = Instance.new("Frame")
+HeaderBottomCover.Size = UDim2.new(1, 0, 0, 12)
+HeaderBottomCover.Position = UDim2.new(0, 0, 1, -12)
+HeaderBottomCover.BackgroundColor3 = Color3.fromRGB(20, 24, 32)
+HeaderBottomCover.BorderSizePixel = 0
+HeaderBottomCover.Parent = Header
+
+local BrandBadge = Instance.new("Frame")
+BrandBadge.Size = UDim2.fromOffset(82, 22)
+BrandBadge.Position = UDim2.fromOffset(12, 12)
+BrandBadge.BackgroundColor3 = Color3.fromRGB(26, 78, 54)
+BrandBadge.Parent = Header
+addCorner(BrandBadge, 6)
+addStroke(BrandBadge, Color3.fromRGB(72, 210, 135), 1)
+
+local BrandGrad = Instance.new("UIGradient")
+BrandGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(42, 150, 95)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(24, 95, 68)),
+})
+BrandGrad.Parent = BrandBadge
+
+local BrandLbl = Instance.new("TextLabel")
+BrandLbl.Size = UDim2.fromScale(1, 1)
+BrandLbl.BackgroundTransparency = 1
+BrandLbl.Font = Enum.Font.GothamBlack
+BrandLbl.TextSize = 11
+BrandLbl.TextColor3 = Color3.fromRGB(235, 255, 244)
+BrandLbl.Text = "STREET HUB"
+BrandLbl.Parent = BrandBadge
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -225, 1, 0)
+Title.Position = UDim2.fromOffset(102, 0)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 14
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.TextColor3 = Color3.fromRGB(242, 246, 250)
+Title.Text = "ตกออโต้: คัดปลา"
+Title.Parent = Header
+
+local StartTimeLbl = Instance.new("TextLabel")
+StartTimeLbl.Size = UDim2.fromOffset(96, 46)
+StartTimeLbl.Position = UDim2.fromOffset(204, 0)
+StartTimeLbl.BackgroundTransparency = 1
+StartTimeLbl.Font = Enum.Font.Gotham
+StartTimeLbl.TextSize = 10
+StartTimeLbl.TextXAlignment = Enum.TextXAlignment.Left
+StartTimeLbl.TextColor3 = Color3.fromRGB(155, 170, 185)
+StartTimeLbl.Text = ""
+StartTimeLbl.Visible = false
+StartTimeLbl.Parent = Header
+
+local HeaderAccent = Instance.new("Frame")
+HeaderAccent.Size = UDim2.new(1, -24, 0, 1)
+HeaderAccent.Position = UDim2.fromOffset(12, 46)
+HeaderAccent.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+HeaderAccent.BorderSizePixel = 0
+HeaderAccent.Parent = Main
+
+local AccentGrad = Instance.new("UIGradient")
+AccentGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(64, 210, 135)),
+	ColorSequenceKeypoint.new(0.6, Color3.fromRGB(48, 120, 185)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(28, 34, 44)),
+})
+AccentGrad.Parent = HeaderAccent
+
+local CounterBtn = Instance.new("TextButton")
+CounterBtn.Size = UDim2.fromOffset(78, 26)
+CounterBtn.Position = UDim2.new(1, -118, 0.5, -13)
+CounterBtn.BackgroundColor3 = Color3.fromRGB(34, 41, 52)
+CounterBtn.Font = Enum.Font.GothamBold
+CounterBtn.TextSize = 12
+CounterBtn.TextColor3 = Color3.fromRGB(235, 242, 248)
+CounterBtn.Text = "ตัวนับ"
+CounterBtn.Parent = Header
+addCorner(CounterBtn, 7)
+addStroke(CounterBtn, Color3.fromRGB(58, 70, 86), 1)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.fromOffset(26, 26)
+CloseBtn.Position = UDim2.new(1, -34, 0.5, -13)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(38, 44, 54)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 13
+CloseBtn.TextColor3 = Color3.fromRGB(220, 228, 236)
+CloseBtn.Text = "X"
+CloseBtn.Parent = Header
+addCorner(CloseBtn, 7)
+addStroke(CloseBtn, Color3.fromRGB(58, 70, 86), 1)
+
+-- Mini floating button when minimized
+local MiniBtn = Instance.new("TextButton")
+MiniBtn.Size = UDim2.fromOffset(172, 34)
+MiniBtn.Position = UDim2.new(0.03, 0, 0.11, 0)
+MiniBtn.BackgroundColor3 = Color3.fromRGB(18, 24, 30)
+MiniBtn.Font = Enum.Font.GothamBold
+MiniBtn.TextSize = 12
+MiniBtn.TextColor3 = Color3.fromRGB(235, 245, 240)
+MiniBtn.Text = "STREET HUB · ตกออโต้"
+MiniBtn.Visible = false
+MiniBtn.Active = true
+MiniBtn.Draggable = true
+MiniBtn.Parent = ScreenGui
+addCorner(MiniBtn, 9)
+addStroke(MiniBtn, Color3.fromRGB(68, 200, 125), 1.2)
+
+-- Counter Full Page (ตัวนับการตก)
+local CounterPage = Instance.new("Frame")
+CounterPage.Size = UDim2.new(1, -24, 1, -64)
+CounterPage.Position = UDim2.fromOffset(12, 54)
+CounterPage.BackgroundTransparency = 1
+CounterPage.Visible = false
+CounterPage.Parent = Main
+
+local CardLeft = Instance.new("Frame")
+CardLeft.Size = UDim2.new(0.5, -4, 0, 74)
+CardLeft.Position = UDim2.fromOffset(0, 0)
+CardLeft.BackgroundColor3 = Color3.fromRGB(28, 33, 39)
+CardLeft.Parent = CounterPage
+addCorner(CardLeft, 8)
+addStroke(CardLeft, Color3.fromRGB(48, 56, 66), 1)
+
+local CardLeftTitle = Instance.new("TextLabel")
+CardLeftTitle.Size = UDim2.new(1, -16, 0, 16)
+CardLeftTitle.Position = UDim2.fromOffset(8, 6)
+CardLeftTitle.BackgroundTransparency = 1
+CardLeftTitle.Font = Enum.Font.Gotham
+CardLeftTitle.TextSize = 11
+CardLeftTitle.TextXAlignment = Enum.TextXAlignment.Left
+CardLeftTitle.TextColor3 = Color3.fromRGB(165, 175, 185)
+CardLeftTitle.Text = "ได้เงินเฉลี่ยต่อชั่วโมง"
+CardLeftTitle.Parent = CardLeft
+
+local CardLeftVal = Instance.new("TextLabel")
+CardLeftVal.Size = UDim2.new(1, -16, 0, 28)
+CardLeftVal.Position = UDim2.fromOffset(8, 22)
+CardLeftVal.BackgroundTransparency = 1
+CardLeftVal.Font = Enum.Font.GothamBold
+CardLeftVal.TextSize = 20
+CardLeftVal.TextXAlignment = Enum.TextXAlignment.Left
+CardLeftVal.TextColor3 = Color3.fromRGB(245, 248, 250)
+CardLeftVal.Text = "฿0"
+CardLeftVal.Parent = CardLeft
+
+local CardLeftSub = Instance.new("TextLabel")
+CardLeftSub.Size = UDim2.new(1, -16, 0, 16)
+CardLeftSub.Position = UDim2.fromOffset(8, 52)
+CardLeftSub.BackgroundTransparency = 1
+CardLeftSub.Font = Enum.Font.Gotham
+CardLeftSub.TextSize = 10
+CardLeftSub.TextXAlignment = Enum.TextXAlignment.Left
+CardLeftSub.TextColor3 = Color3.fromRGB(145, 155, 165)
+CardLeftSub.Text = "ราคาดิบ ฿0 / ชม."
+CardLeftSub.Parent = CardLeft
+
+local CardRight = Instance.new("Frame")
+CardRight.Size = UDim2.new(0.5, -4, 0, 74)
+CardRight.Position = UDim2.new(0.5, 4, 0, 0)
+CardRight.BackgroundColor3 = Color3.fromRGB(28, 33, 39)
+CardRight.Parent = CounterPage
+addCorner(CardRight, 8)
+addStroke(CardRight, Color3.fromRGB(48, 56, 66), 1)
+
+local CardRightTitle = Instance.new("TextLabel")
+CardRightTitle.Size = UDim2.new(1, -16, 0, 16)
+CardRightTitle.Position = UDim2.fromOffset(8, 6)
+CardRightTitle.BackgroundTransparency = 1
+CardRightTitle.Font = Enum.Font.Gotham
+CardRightTitle.TextSize = 11
+CardRightTitle.TextXAlignment = Enum.TextXAlignment.Left
+CardRightTitle.TextColor3 = Color3.fromRGB(165, 175, 185)
+CardRightTitle.Text = "ปลาที่เก็บ ถ้าขายตอนนี้"
+CardRightTitle.Parent = CardRight
+
+local CardRightVal = Instance.new("TextLabel")
+CardRightVal.Size = UDim2.new(1, -16, 0, 28)
+CardRightVal.Position = UDim2.fromOffset(8, 22)
+CardRightVal.BackgroundTransparency = 1
+CardRightVal.Font = Enum.Font.GothamBold
+CardRightVal.TextSize = 20
+CardRightVal.TextXAlignment = Enum.TextXAlignment.Left
+CardRightVal.TextColor3 = Color3.fromRGB(245, 248, 250)
+CardRightVal.Text = "฿0"
+CardRightVal.Parent = CardRight
+
+local CardRightSub = Instance.new("TextLabel")
+CardRightSub.Size = UDim2.new(1, -16, 0, 16)
+CardRightSub.Position = UDim2.fromOffset(8, 52)
+CardRightSub.BackgroundTransparency = 1
+CardRightSub.Font = Enum.Font.Gotham
+CardRightSub.TextSize = 10
+CardRightSub.TextXAlignment = Enum.TextXAlignment.Left
+CardRightSub.TextColor3 = Color3.fromRGB(145, 155, 165)
+CardRightSub.Text = "ราคาดิบ ฿0"
+CardRightSub.Parent = CardRight
+
+-- Time Progress Row
+local TimeRow = Instance.new("Frame")
+TimeRow.Size = UDim2.new(1, 0, 0, 20)
+TimeRow.Position = UDim2.fromOffset(0, 82)
+TimeRow.BackgroundTransparency = 1
+TimeRow.Parent = CounterPage
+
+local ElapsedLbl = Instance.new("TextLabel")
+ElapsedLbl.Size = UDim2.fromOffset(105, 20)
+ElapsedLbl.BackgroundTransparency = 1
+ElapsedLbl.Font = Enum.Font.GothamBold
+ElapsedLbl.TextSize = 11
+ElapsedLbl.TextXAlignment = Enum.TextXAlignment.Left
+ElapsedLbl.TextColor3 = Color3.fromRGB(220, 228, 235)
+ElapsedLbl.Text = "ผ่านไป 0:00"
+ElapsedLbl.Parent = TimeRow
+
+local TimeBarBg = Instance.new("Frame")
+TimeBarBg.Size = UDim2.new(1, -195, 0, 5)
+TimeBarBg.Position = UDim2.fromOffset(105, 8)
+TimeBarBg.BackgroundColor3 = Color3.fromRGB(45, 52, 60)
+TimeBarBg.Parent = TimeRow
+addCorner(TimeBarBg, 3)
+
+local TimeBarFill = Instance.new("Frame")
+TimeBarFill.Size = UDim2.new(0, 0, 1, 0)
+TimeBarFill.BackgroundColor3 = Color3.fromRGB(245, 248, 250)
+TimeBarFill.Parent = TimeBarBg
+addCorner(TimeBarFill, 3)
+
+local AutoTimeLbl = Instance.new("TextLabel")
+AutoTimeLbl.Size = UDim2.fromOffset(85, 20)
+AutoTimeLbl.Position = UDim2.new(1, -85, 0, 0)
+AutoTimeLbl.BackgroundTransparency = 1
+AutoTimeLbl.Font = Enum.Font.GothamBold
+AutoTimeLbl.TextSize = 11
+AutoTimeLbl.TextXAlignment = Enum.TextXAlignment.Right
+AutoTimeLbl.TextColor3 = Color3.fromRGB(165, 175, 185)
+AutoTimeLbl.Text = "ออโต้จริง 0:00"
+AutoTimeLbl.Parent = TimeRow
+
+-- 15m Chart Section
+local ChartTitle = Instance.new("TextLabel")
+ChartTitle.Size = UDim2.new(0.55, 0, 0, 16)
+ChartTitle.Position = UDim2.fromOffset(0, 108)
+ChartTitle.BackgroundTransparency = 1
+ChartTitle.Font = Enum.Font.Gotham
+ChartTitle.TextSize = 11
+ChartTitle.TextXAlignment = Enum.TextXAlignment.Left
+ChartTitle.TextColor3 = Color3.fromRGB(165, 175, 185)
+ChartTitle.Text = "เงินดิบทุก 15 นาที"
+ChartTitle.Parent = CounterPage
+
+local ChartCurLbl = Instance.new("TextLabel")
+ChartCurLbl.Size = UDim2.new(0.45, 0, 0, 16)
+ChartCurLbl.Position = UDim2.new(0.55, 0, 0, 108)
+ChartCurLbl.BackgroundTransparency = 1
+ChartCurLbl.Font = Enum.Font.Gotham
+ChartCurLbl.TextSize = 11
+ChartCurLbl.TextXAlignment = Enum.TextXAlignment.Right
+ChartCurLbl.TextColor3 = Color3.fromRGB(165, 175, 185)
+ChartCurLbl.Text = "รอบนี้ ฿0"
+ChartCurLbl.Parent = CounterPage
+
+local ChartBox = Instance.new("Frame")
+ChartBox.Size = UDim2.new(1, 0, 0, 44)
+ChartBox.Position = UDim2.fromOffset(0, 126)
+ChartBox.BackgroundTransparency = 1
+ChartBox.Parent = CounterPage
+
+local ChartBars = {}
+for i = 1, 12 do
+	local barBg = Instance.new("Frame")
+	barBg.Size = UDim2.new(1 / 12, -3, 1, 0)
+	barBg.Position = UDim2.new((i - 1) / 12, 1, 0, 0)
+	barBg.BackgroundColor3 = Color3.fromRGB(32, 37, 44)
+	barBg.BorderSizePixel = 0
+	barBg.Parent = ChartBox
+	addCorner(barBg, 3)
+
+	local barFill = Instance.new("Frame")
+	barFill.Size = UDim2.new(1, 0, 0, 2)
+	barFill.Position = UDim2.new(0, 0, 1, -2)
+	barFill.BackgroundColor3 = Color3.fromRGB(240, 245, 250)
+	barFill.BorderSizePixel = 0
+	barFill.Parent = barBg
+	addCorner(barFill, 2)
+	ChartBars[i] = barFill
+end
+
+-- Catch Ratio Row
+local RatioRow = Instance.new("Frame")
+RatioRow.Size = UDim2.new(1, 0, 0, 20)
+RatioRow.Position = UDim2.fromOffset(0, 176)
+RatioRow.BackgroundTransparency = 1
+RatioRow.Parent = CounterPage
+
+local CaughtTotalLbl = Instance.new("TextLabel")
+CaughtTotalLbl.Size = UDim2.fromOffset(80, 20)
+CaughtTotalLbl.BackgroundTransparency = 1
+CaughtTotalLbl.Font = Enum.Font.GothamBold
+CaughtTotalLbl.TextSize = 11
+CaughtTotalLbl.TextXAlignment = Enum.TextXAlignment.Left
+CaughtTotalLbl.TextColor3 = Color3.fromRGB(235, 240, 245)
+CaughtTotalLbl.Text = "ตก 0 ตัว"
+CaughtTotalLbl.Parent = RatioRow
+
+local RatioBarBg = Instance.new("Frame")
+RatioBarBg.Size = UDim2.new(1, -200, 0, 5)
+RatioBarBg.Position = UDim2.fromOffset(80, 8)
+RatioBarBg.BackgroundColor3 = Color3.fromRGB(52, 60, 70)
+RatioBarBg.Parent = RatioRow
+addCorner(RatioBarBg, 3)
+
+local RatioBarFill = Instance.new("Frame")
+RatioBarFill.Size = UDim2.new(1, 0, 1, 0)
+RatioBarFill.BackgroundColor3 = Color3.fromRGB(245, 248, 250)
+RatioBarFill.Parent = RatioBarBg
+addCorner(RatioBarFill, 3)
+
+local KeptRelLbl = Instance.new("TextLabel")
+KeptRelLbl.Size = UDim2.fromOffset(115, 20)
+KeptRelLbl.Position = UDim2.new(1, -115, 0, 0)
+KeptRelLbl.BackgroundTransparency = 1
+KeptRelLbl.Font = Enum.Font.GothamBold
+KeptRelLbl.TextSize = 11
+KeptRelLbl.TextXAlignment = Enum.TextXAlignment.Right
+KeptRelLbl.TextColor3 = Color3.fromRGB(95, 215, 145)
+KeptRelLbl.Text = "เก็บ 0 · ปล่อย 0"
+KeptRelLbl.Parent = RatioRow
+
+-- Counter Sub-tabs (ที่เก็บ / ที่ปล่อย)
+local CTabRow = Instance.new("Frame")
+CTabRow.Size = UDim2.new(1, 0, 0, 26)
+CTabRow.Position = UDim2.fromOffset(0, 202)
+CTabRow.BackgroundTransparency = 1
+CTabRow.Parent = CounterPage
+
+local CKeptBtn = Instance.new("TextButton")
+CKeptBtn.Size = UDim2.fromOffset(58, 24)
+CKeptBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+CKeptBtn.Font = Enum.Font.GothamBold
+CKeptBtn.TextSize = 11
+CKeptBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+CKeptBtn.Text = "ที่เก็บ"
+CKeptBtn.Parent = CTabRow
+addCorner(CKeptBtn, 12)
+
+local CRelBtn = Instance.new("TextButton")
+CRelBtn.Size = UDim2.fromOffset(64, 24)
+CRelBtn.Position = UDim2.fromOffset(64, 0)
+CRelBtn.BackgroundColor3 = Color3.fromRGB(36, 42, 50)
+CRelBtn.Font = Enum.Font.GothamBold
+CRelBtn.TextSize = 11
+CRelBtn.TextColor3 = Color3.fromRGB(190, 200, 210)
+CRelBtn.Text = "ที่ปล่อย"
+CRelBtn.Parent = CTabRow
+addCorner(CRelBtn, 12)
+
+local CSpeciesCountLbl = Instance.new("TextLabel")
+CSpeciesCountLbl.Size = UDim2.new(1, -135, 0, 24)
+CSpeciesCountLbl.Position = UDim2.fromOffset(135, 0)
+CSpeciesCountLbl.BackgroundTransparency = 1
+CSpeciesCountLbl.Font = Enum.Font.Gotham
+CSpeciesCountLbl.TextSize = 11
+CSpeciesCountLbl.TextXAlignment = Enum.TextXAlignment.Right
+CSpeciesCountLbl.TextColor3 = Color3.fromRGB(150, 160, 172)
+CSpeciesCountLbl.Text = "0 ชนิด · เรียงตามเงิน"
+CSpeciesCountLbl.Parent = CTabRow
+
+-- Species Breakdown Scroll List
+local CListScroll = Instance.new("ScrollingFrame")
+CListScroll.Size = UDim2.new(1, 0, 1, -304)
+CListScroll.Position = UDim2.fromOffset(0, 232)
+CListScroll.BackgroundTransparency = 1
+CListScroll.BorderSizePixel = 0
+CListScroll.ScrollBarThickness = 4
+CListScroll.CanvasSize = UDim2.fromOffset(0, 0)
+CListScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+CListScroll.Parent = CounterPage
+
+local CListLayout = Instance.new("UIListLayout")
+CListLayout.Padding = UDim.new(0, 5)
+CListLayout.Parent = CListScroll
+
+-- Top Earner + Released Summary Bar
+local TopEarnerBox = Instance.new("Frame")
+TopEarnerBox.Size = UDim2.new(1, 0, 0, 28)
+TopEarnerBox.Position = UDim2.new(0, 0, 1, -68)
+TopEarnerBox.BackgroundColor3 = Color3.fromRGB(28, 33, 39)
+TopEarnerBox.Parent = CounterPage
+addCorner(TopEarnerBox, 6)
+addStroke(TopEarnerBox, Color3.fromRGB(48, 56, 66), 1)
+
+local TopEarnerLbl = Instance.new("TextLabel")
+TopEarnerLbl.Size = UDim2.new(1, -16, 1, 0)
+TopEarnerLbl.Position = UDim2.fromOffset(8, 0)
+TopEarnerLbl.BackgroundTransparency = 1
+TopEarnerLbl.Font = Enum.Font.GothamBold
+TopEarnerLbl.TextSize = 11
+TopEarnerLbl.TextXAlignment = Enum.TextXAlignment.Left
+TopEarnerLbl.TextColor3 = Color3.fromRGB(235, 225, 175)
+TopEarnerLbl.Text = "ทำเงินมากสุด: - · ปล่อยไปรวม ฿0 (ดิบ)"
+TopEarnerLbl.Parent = TopEarnerBox
+
+-- Counter Footer (Reset Button)
+local CounterNote = Instance.new("TextLabel")
+CounterNote.Size = UDim2.new(1, -140, 0, 30)
+CounterNote.Position = UDim2.new(0, 0, 1, -32)
+CounterNote.BackgroundTransparency = 1
+CounterNote.Font = Enum.Font.Gotham
+CounterNote.TextSize = 11
+CounterNote.TextXAlignment = Enum.TextXAlignment.Left
+CounterNote.TextColor3 = Color3.fromRGB(150, 160, 172)
+CounterNote.Text = "ตกต่อหลายรอบได้ นับจนกว่าจะล้าง"
+CounterNote.Parent = CounterPage
+
+local ResetCounterBtn = Instance.new("TextButton")
+ResetCounterBtn.Size = UDim2.fromOffset(130, 30)
+ResetCounterBtn.Position = UDim2.new(1, -130, 1, -32)
+ResetCounterBtn.BackgroundColor3 = Color3.fromRGB(36, 42, 50)
+ResetCounterBtn.Font = Enum.Font.GothamBold
+ResetCounterBtn.TextSize = 12
+ResetCounterBtn.TextColor3 = Color3.fromRGB(235, 240, 245)
+ResetCounterBtn.Text = "ล้าง เริ่มนับใหม่"
+ResetCounterBtn.Parent = CounterPage
+addCorner(ResetCounterBtn, 15)
+addStroke(ResetCounterBtn, Color3.fromRGB(68, 76, 86), 1)
+
+-- Status Banner
+local StatusBanner = Instance.new("Frame")
+StatusBanner.Size = UDim2.new(1, -24, 0, 30)
+StatusBanner.Position = UDim2.fromOffset(12, 54)
+StatusBanner.BackgroundColor3 = Color3.fromRGB(24, 30, 38)
+StatusBanner.Parent = Main
+addCorner(StatusBanner, 8)
+addStroke(StatusBanner, Color3.fromRGB(48, 58, 72), 1)
+
+local StatusLabel = Instance.new("TextLabel")
+StatusLabel.Size = UDim2.new(1, -16, 1, 0)
+StatusLabel.Position = UDim2.fromOffset(8, 0)
+StatusLabel.BackgroundTransparency = 1
+StatusLabel.Font = Enum.Font.GothamBold
+StatusLabel.TextSize = 12
+StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+StatusLabel.TextColor3 = Color3.fromRGB(165, 225, 185)
+StatusLabel.Text = "สถานะ: พร้อมตกปลา"
+StatusLabel.Parent = StatusBanner
+
+-- Tabs (ปกติ / ขั้นสูง · เลือกชนิด)
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -24, 0, 32)
+TabBar.Position = UDim2.fromOffset(12, 90)
+TabBar.BackgroundColor3 = Color3.fromRGB(26, 32, 40)
+TabBar.Parent = Main
+addCorner(TabBar, 8)
+
+local NormalTabBtn = Instance.new("TextButton")
+NormalTabBtn.Size = UDim2.new(0.5, -3, 1, -4)
+NormalTabBtn.Position = UDim2.fromOffset(2, 2)
+NormalTabBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+NormalTabBtn.Font = Enum.Font.GothamBold
+NormalTabBtn.TextSize = 12
+NormalTabBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+NormalTabBtn.Text = "ปกติ"
+NormalTabBtn.Parent = TabBar
+addCorner(NormalTabBtn, 6)
+
+local AdvTabBtn = Instance.new("TextButton")
+AdvTabBtn.Size = UDim2.new(0.5, -3, 1, -4)
+AdvTabBtn.Position = UDim2.new(0.5, 1, 0, 2)
+AdvTabBtn.BackgroundTransparency = 1
+AdvTabBtn.Font = Enum.Font.GothamBold
+AdvTabBtn.TextSize = 12
+AdvTabBtn.TextColor3 = Color3.fromRGB(200, 208, 218)
+AdvTabBtn.Text = "ขั้นสูง · เลือกชนิด"
+AdvTabBtn.Parent = TabBar
+addCorner(AdvTabBtn, 6)
+
+-- Rule Summary Box
+local SummaryBox = Instance.new("Frame")
+SummaryBox.Size = UDim2.new(1, -24, 0, 48)
+SummaryBox.Position = UDim2.fromOffset(12, 128)
+SummaryBox.BackgroundColor3 = Color3.fromRGB(16, 36, 26)
+SummaryBox.Parent = Main
+addCorner(SummaryBox, 8)
+addStroke(SummaryBox, Color3.fromRGB(44, 110, 74), 1)
+
+local SummaryMain = Instance.new("TextLabel")
+SummaryMain.Size = UDim2.new(1, -16, 0, 22)
+SummaryMain.Position = UDim2.fromOffset(8, 4)
+SummaryMain.BackgroundTransparency = 1
+SummaryMain.Font = Enum.Font.GothamBold
+SummaryMain.TextSize = 13
+SummaryMain.TextXAlignment = Enum.TextXAlignment.Left
+SummaryMain.TextColor3 = Color3.fromRGB(242, 205, 110)
+SummaryMain.Text = "เก็บ ราคามากกว่า ฿100"
+SummaryMain.Parent = SummaryBox
+
+local SummarySub = Instance.new("TextLabel")
+SummarySub.Size = UDim2.new(1, -16, 0, 18)
+SummarySub.Position = UDim2.fromOffset(8, 25)
+SummarySub.BackgroundTransparency = 1
+SummarySub.Font = Enum.Font.GothamBold
+SummarySub.TextSize = 12
+SummarySub.TextXAlignment = Enum.TextXAlignment.Left
+SummarySub.TextColor3 = Color3.fromRGB(105, 220, 135)
+SummarySub.Text = "นอกนั้นปล่อย"
+SummarySub.Parent = SummaryBox
+
+-- Normal Tab Container
+local NormalPage = Instance.new("Frame")
+NormalPage.Size = UDim2.new(1, -24, 0, 346)
+NormalPage.Position = UDim2.fromOffset(12, 184)
+NormalPage.BackgroundTransparency = 1
+NormalPage.Parent = Main
+
+-- Advanced Tab Container (Sub-tabs + Search + 2-Col Grid)
+local AdvPage = Instance.new("Frame")
+AdvPage.Size = UDim2.new(1, -24, 0, 350)
+AdvPage.Position = UDim2.fromOffset(12, 184)
+AdvPage.BackgroundTransparency = 1
+AdvPage.Visible = false
+AdvPage.Parent = Main
+
+local AdvSubBar = Instance.new("Frame")
+AdvSubBar.Size = UDim2.new(1, 0, 0, 28)
+AdvSubBar.Position = UDim2.fromOffset(0, 0)
+AdvSubBar.BackgroundColor3 = Color3.fromRGB(31, 36, 42)
+AdvSubBar.Parent = AdvPage
+addCorner(AdvSubBar, 14)
+
+local AdvAddBtn = Instance.new("TextButton")
+AdvAddBtn.Size = UDim2.new(0.5, -2, 1, -4)
+AdvAddBtn.Position = UDim2.fromOffset(2, 2)
+AdvAddBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+AdvAddBtn.Font = Enum.Font.GothamBold
+AdvAddBtn.TextSize = 11
+AdvAddBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+AdvAddBtn.Text = "เก็บเพิ่ม (ร่วมกับราคา)"
+AdvAddBtn.Parent = AdvSubBar
+addCorner(AdvAddBtn, 12)
+
+local AdvHuntBtn = Instance.new("TextButton")
+AdvHuntBtn.Size = UDim2.new(0.5, -2, 1, -4)
+AdvHuntBtn.Position = UDim2.new(0.5, 0, 0, 2)
+AdvHuntBtn.BackgroundTransparency = 1
+AdvHuntBtn.Font = Enum.Font.GothamBold
+AdvHuntBtn.TextSize = 11
+AdvHuntBtn.TextColor3 = Color3.fromRGB(185, 195, 205)
+AdvHuntBtn.Text = "ล่าชนิดเดียว"
+AdvHuntBtn.Parent = AdvSubBar
+addCorner(AdvHuntBtn, 12)
+
+local SearchBox = Instance.new("TextBox")
+SearchBox.Size = UDim2.new(1, 0, 0, 30)
+SearchBox.Position = UDim2.fromOffset(0, 34)
+SearchBox.BackgroundColor3 = Color3.fromRGB(30, 35, 41)
+SearchBox.Font = Enum.Font.Gotham
+SearchBox.TextSize = 12
+SearchBox.TextXAlignment = Enum.TextXAlignment.Left
+SearchBox.TextColor3 = Color3.fromRGB(235, 240, 245)
+SearchBox.PlaceholderColor3 = Color3.fromRGB(130, 140, 152)
+SearchBox.PlaceholderText = "ค้นชื่อปลา"
+SearchBox.Text = ""
+SearchBox.ClearTextOnFocus = false
+SearchBox.Parent = AdvPage
+addCorner(SearchBox, 8)
+addStroke(SearchBox, Color3.fromRGB(48, 56, 66), 1)
+
+local SearchPad = Instance.new("UIPadding")
+SearchPad.PaddingLeft = UDim.new(0, 10)
+SearchPad.PaddingRight = UDim.new(0, 10)
+SearchPad.Parent = SearchBox
+
+local AdvGridScroll = Instance.new("ScrollingFrame")
+AdvGridScroll.Size = UDim2.new(1, 0, 1, -70)
+AdvGridScroll.Position = UDim2.fromOffset(0, 70)
+AdvGridScroll.BackgroundTransparency = 1
+AdvGridScroll.BorderSizePixel = 0
+AdvGridScroll.ScrollBarThickness = 4
+AdvGridScroll.CanvasSize = UDim2.fromOffset(0, 0)
+AdvGridScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+AdvGridScroll.Parent = AdvPage
+
+local AdvGrid = Instance.new("UIGridLayout")
+AdvGrid.CellSize = UDim2.new(0.5, -4, 0, 34)
+AdvGrid.CellPadding = UDim2.fromOffset(6, 5)
+AdvGrid.SortOrder = Enum.SortOrder.LayoutOrder
+AdvGrid.Parent = AdvGridScroll
+
+local AdvPad = Instance.new("UIPadding")
+AdvPad.PaddingTop = UDim.new(0, 2)
+AdvPad.PaddingBottom = UDim.new(0, 4)
+AdvPad.Parent = AdvGridScroll
+
+local function makeRow(y, height)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, height or 38)
+	row.Position = UDim2.fromOffset(0, y)
+	row.BackgroundColor3 = Color3.fromRGB(30, 35, 41)
+	row.Parent = NormalPage
+	addCorner(row, 8)
+	addStroke(row, Color3.fromRGB(46, 54, 64), 1)
+	return row
+end
+
+local function makeToggle(parent, initial, onChanged)
+	local bg = Instance.new("TextButton")
+	bg.Size = UDim2.fromOffset(48, 24)
+	bg.Position = UDim2.new(1, -58, 0.5, -12)
+	bg.Text = ""
+	bg.AutoButtonColor = false
+	bg.Parent = parent
+	addCorner(bg, 12)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(18, 18)
+	knob.BackgroundColor3 = Color3.fromRGB(245, 248, 250)
+	knob.Parent = bg
+	addCorner(knob, 9)
+
+	local val = initial
+	local function render()
+		if val then
+			bg.BackgroundColor3 = Color3.fromRGB(46, 175, 105)
+			knob.Position = UDim2.fromOffset(27, 3)
+		else
+			bg.BackgroundColor3 = Color3.fromRGB(68, 76, 86)
+			knob.Position = UDim2.fromOffset(3, 3)
+		end
+	end
+	render()
+
+	table.insert(Connections, bg.MouseButton1Click:Connect(function()
+		if State.Destroyed then
+			return
+		end
+		val = not val
+		render()
+		onChanged(val)
+	end))
+	return render
+end
+
+-- Row 1: คัดปลา
+local RowFilter = makeRow(0, 38)
+local LblFilter = Instance.new("TextLabel")
+LblFilter.Size = UDim2.new(0.6, 0, 1, 0)
+LblFilter.Position = UDim2.fromOffset(12, 0)
+LblFilter.BackgroundTransparency = 1
+LblFilter.Font = Enum.Font.GothamBold
+LblFilter.TextSize = 13
+LblFilter.TextXAlignment = Enum.TextXAlignment.Left
+LblFilter.TextColor3 = Color3.fromRGB(235, 240, 245)
+LblFilter.Text = "คัดปลา"
+LblFilter.Parent = RowFilter
+
+-- Row 2: ราคาต่ำสุด
+local RowPrice = makeRow(44, 38)
+local LblPrice = Instance.new("TextLabel")
+LblPrice.Size = UDim2.new(0.45, 0, 1, 0)
+LblPrice.Position = UDim2.fromOffset(12, 0)
+LblPrice.BackgroundTransparency = 1
+LblPrice.Font = Enum.Font.GothamBold
+LblPrice.TextSize = 13
+LblPrice.TextXAlignment = Enum.TextXAlignment.Left
+LblPrice.TextColor3 = Color3.fromRGB(235, 240, 245)
+LblPrice.Text = "ราคาต่ำสุด"
+LblPrice.Parent = RowPrice
+
+local PriceMinus = Instance.new("TextButton")
+PriceMinus.Size = UDim2.fromOffset(28, 26)
+PriceMinus.Position = UDim2.new(1, -138, 0.5, -13)
+PriceMinus.BackgroundColor3 = Color3.fromRGB(45, 52, 60)
+PriceMinus.Font = Enum.Font.GothamBold
+PriceMinus.TextSize = 16
+PriceMinus.TextColor3 = Color3.fromRGB(235, 240, 245)
+PriceMinus.Text = "-"
+PriceMinus.Parent = RowPrice
+addCorner(PriceMinus, 6)
+
+local PriceVal = Instance.new("TextBox")
+PriceVal.Size = UDim2.fromOffset(64, 26)
+PriceVal.Position = UDim2.new(1, -106, 0.5, -13)
+PriceVal.BackgroundColor3 = Color3.fromRGB(24, 28, 34)
+PriceVal.Font = Enum.Font.GothamBold
+PriceVal.TextSize = 13
+PriceVal.TextColor3 = Color3.fromRGB(245, 248, 250)
+PriceVal.PlaceholderText = "0"
+PriceVal.PlaceholderColor3 = Color3.fromRGB(120, 130, 140)
+PriceVal.ClearTextOnFocus = false
+PriceVal.Text = "฿100"
+PriceVal.Parent = RowPrice
+addCorner(PriceVal, 6)
+
+local PricePlus = Instance.new("TextButton")
+PricePlus.Size = UDim2.fromOffset(28, 26)
+PricePlus.Position = UDim2.new(1, -38, 0.5, -13)
+PricePlus.BackgroundColor3 = Color3.fromRGB(45, 52, 60)
+PricePlus.Font = Enum.Font.GothamBold
+PricePlus.TextSize = 16
+PricePlus.TextColor3 = Color3.fromRGB(235, 240, 245)
+PricePlus.Text = "+"
+PricePlus.Parent = RowPrice
+addCorner(PricePlus, 6)
+
+-- Row 3: น้ำหนักต่ำสุด
+local RowWeight = makeRow(88, 38)
+local LblWeight = Instance.new("TextLabel")
+LblWeight.Size = UDim2.new(0.45, 0, 1, 0)
+LblWeight.Position = UDim2.fromOffset(12, 0)
+LblWeight.BackgroundTransparency = 1
+LblWeight.Font = Enum.Font.GothamBold
+LblWeight.TextSize = 13
+LblWeight.TextXAlignment = Enum.TextXAlignment.Left
+LblWeight.TextColor3 = Color3.fromRGB(235, 240, 245)
+LblWeight.Text = "น้ำหนักต่ำสุด"
+LblWeight.Parent = RowWeight
+
+local WeightMinus = Instance.new("TextButton")
+WeightMinus.Size = UDim2.fromOffset(28, 26)
+WeightMinus.Position = UDim2.new(1, -138, 0.5, -13)
+WeightMinus.BackgroundColor3 = Color3.fromRGB(45, 52, 60)
+WeightMinus.Font = Enum.Font.GothamBold
+WeightMinus.TextSize = 16
+WeightMinus.TextColor3 = Color3.fromRGB(235, 240, 245)
+WeightMinus.Text = "-"
+WeightMinus.Parent = RowWeight
+addCorner(WeightMinus, 6)
+
+local WeightVal = Instance.new("TextBox")
+WeightVal.Size = UDim2.fromOffset(64, 26)
+WeightVal.Position = UDim2.new(1, -106, 0.5, -13)
+WeightVal.BackgroundColor3 = Color3.fromRGB(24, 28, 34)
+WeightVal.Font = Enum.Font.GothamBold
+WeightVal.TextSize = 13
+WeightVal.TextColor3 = Color3.fromRGB(160, 170, 180)
+WeightVal.PlaceholderText = "0"
+WeightVal.PlaceholderColor3 = Color3.fromRGB(120, 130, 140)
+WeightVal.ClearTextOnFocus = false
+WeightVal.Text = "ปิด"
+WeightVal.Parent = RowWeight
+addCorner(WeightVal, 6)
+
+local WeightPlus = Instance.new("TextButton")
+WeightPlus.Size = UDim2.fromOffset(28, 26)
+WeightPlus.Position = UDim2.new(1, -38, 0.5, -13)
+WeightPlus.BackgroundColor3 = Color3.fromRGB(45, 52, 60)
+WeightPlus.Font = Enum.Font.GothamBold
+WeightPlus.TextSize = 16
+WeightPlus.TextColor3 = Color3.fromRGB(235, 240, 245)
+WeightPlus.Text = "+"
+WeightPlus.Parent = RowWeight
+addCorner(WeightPlus, 6)
+
+-- Section: เก็บเสมอ
+local LblAlways = Instance.new("TextLabel")
+LblAlways.Size = UDim2.new(1, 0, 0, 20)
+LblAlways.Position = UDim2.fromOffset(4, 132)
+LblAlways.BackgroundTransparency = 1
+LblAlways.Font = Enum.Font.GothamBold
+LblAlways.TextSize = 12
+LblAlways.TextXAlignment = Enum.TextXAlignment.Left
+LblAlways.TextColor3 = Color3.fromRGB(235, 195, 85)
+LblAlways.Text = "เก็บเสมอ"
+LblAlways.Parent = NormalPage
+
+local ChipContainer = Instance.new("Frame")
+ChipContainer.Size = UDim2.new(1, 0, 0, 30)
+ChipContainer.Position = UDim2.fromOffset(0, 154)
+ChipContainer.BackgroundTransparency = 1
+ChipContainer.Parent = NormalPage
+
+local ChipLayout = Instance.new("UIListLayout")
+ChipLayout.FillDirection = Enum.FillDirection.Horizontal
+ChipLayout.Padding = UDim.new(0, 6)
+ChipLayout.Parent = ChipContainer
+
+local AlwaysDefs = {
+	{ key = "Gold", label = "ทอง", color = Color3.fromRGB(220, 175, 55) },
+	{ key = "Rainbow", label = "รุ้ง", color = Color3.fromRGB(165, 120, 240) },
+	{ key = "New", label = "ปลาใหม่", color = Color3.fromRGB(85, 195, 130) },
+	{ key = "Legend", label = "ตำนาน", color = Color3.fromRGB(235, 165, 50) },
+}
+
+local ChipButtons = {}
+for _, def in ipairs(AlwaysDefs) do
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(72, 26)
+	btn.BackgroundColor3 = Color3.fromRGB(36, 42, 50)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.TextColor3 = def.color
+	btn.Text = def.label
+	btn.Parent = ChipContainer
+	addCorner(btn, 13)
+	local stroke = addStroke(btn, def.color, 1)
+
+	local function refresh()
+		local on = State.AlwaysKeep[def.key]
+		btn.BackgroundTransparency = on and 0 or 0.5
+		stroke.Transparency = on and 0 or 0.65
+		btn.TextTransparency = on and 0 or 0.5
+	end
+	refresh()
+
+	table.insert(Connections, btn.MouseButton1Click:Connect(function()
+		if State.Destroyed then
+			return
+		end
+		State.AlwaysKeep[def.key] = not State.AlwaysKeep[def.key]
+		refresh()
+		saveConfig()
+	end))
+	ChipButtons[def.key] = refresh
+end
+
+-- Row 4: ปลาใหญ่ (> 30 กก.)
+local RowBig = makeRow(192, 52)
+local LblBig = Instance.new("TextLabel")
+LblBig.Size = UDim2.new(0.45, 0, 0, 22)
+LblBig.Position = UDim2.fromOffset(12, 6)
+LblBig.BackgroundTransparency = 1
+LblBig.Font = Enum.Font.GothamBold
+LblBig.TextSize = 13
+LblBig.TextXAlignment = Enum.TextXAlignment.Left
+LblBig.TextColor3 = Color3.fromRGB(235, 240, 245)
+LblBig.Text = "ปลาใหญ่"
+LblBig.Parent = RowBig
+
+local LblBigSub = Instance.new("TextLabel")
+LblBigSub.Size = UDim2.new(0.45, 0, 0, 18)
+LblBigSub.Position = UDim2.fromOffset(12, 26)
+LblBigSub.BackgroundTransparency = 1
+LblBigSub.Font = Enum.Font.Gotham
+LblBigSub.TextSize = 11
+LblBigSub.TextXAlignment = Enum.TextXAlignment.Left
+LblBigSub.TextColor3 = Color3.fromRGB(190, 198, 208)
+LblBigSub.Text = "หนักมากกว่า 30 กก."
+LblBigSub.Parent = RowBig
+
+local BigModeBtns = {}
+local BigModes = {
+	{ key = "Tie", label = "ผูก", x = -168 },
+	{ key = "Swap", label = "สลับ", x = -114 },
+	{ key = "Release", label = "ปล่อย", x = -60 },
+}
+
+local function refreshBigModes()
+	for key, info in pairs(BigModeBtns) do
+		local active = (State.BigFishModes[key] == true)
+		info.btn.BackgroundColor3 = active and Color3.fromRGB(26, 85, 52) or Color3.fromRGB(45, 52, 60)
+		info.stroke.Color = active and Color3.fromRGB(70, 210, 125) or Color3.fromRGB(70, 78, 88)
+		info.btn.TextColor3 = active and Color3.fromRGB(130, 245, 165) or Color3.fromRGB(205, 212, 220)
+	end
+end
+
+for _, m in ipairs(BigModes) do
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(50, 26)
+	b.Position = UDim2.new(1, m.x, 0.5, -13)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 12
+	b.Text = m.label
+	b.Parent = RowBig
+	addCorner(b, 13)
+	local s = addStroke(b, Color3.fromRGB(70, 78, 88), 1)
+	BigModeBtns[m.key] = { btn = b, stroke = s }
+
+	table.insert(Connections, b.MouseButton1Click:Connect(function()
+		if State.Destroyed then
+			return
+		end
+		State.BigFishModes[m.key] = not State.BigFishModes[m.key]
+		refreshBigModes()
+		saveConfig()
+	end))
+end
+refreshBigModes()
+
+-- Row 5: ถังเต็ม -> ตัวต่อไปลงลังเรือ
+local RowCrate = makeRow(250, 44)
+local LblCrate = Instance.new("TextLabel")
+LblCrate.Size = UDim2.new(0.75, 0, 0, 20)
+LblCrate.Position = UDim2.fromOffset(12, 4)
+LblCrate.BackgroundTransparency = 1
+LblCrate.Font = Enum.Font.GothamBold
+LblCrate.TextSize = 12
+LblCrate.TextXAlignment = Enum.TextXAlignment.Left
+LblCrate.TextColor3 = Color3.fromRGB(235, 240, 245)
+LblCrate.Text = "ถังเต็ม -> ตัวต่อไปลงลังเรือ"
+LblCrate.Parent = RowCrate
+
+local LblCrateSub = Instance.new("TextLabel")
+LblCrateSub.Size = UDim2.new(0.75, 0, 0, 16)
+LblCrateSub.Position = UDim2.fromOffset(12, 23)
+LblCrateSub.BackgroundTransparency = 1
+LblCrateSub.Font = Enum.Font.Gotham
+LblCrateSub.TextSize = 10
+LblCrateSub.TextXAlignment = Enum.TextXAlignment.Left
+LblCrateSub.TextColor3 = Color3.fromRGB(150, 160, 172)
+LblCrateSub.Text = "เรียก BoatCrate อัตโนมัติเมื่อถังเต็ม"
+LblCrateSub.Parent = RowCrate
+
+-- Row 6: ทิ้งปลาในลัง (ระบุราคาขั้นต่ำ)
+local RowCleanCrate = makeRow(300, 44)
+local LblCleanCrate = Instance.new("TextLabel")
+LblCleanCrate.Size = UDim2.new(0.45, 0, 0, 20)
+LblCleanCrate.Position = UDim2.fromOffset(12, 4)
+LblCleanCrate.BackgroundTransparency = 1
+LblCleanCrate.Font = Enum.Font.GothamBold
+LblCleanCrate.TextSize = 12
+LblCleanCrate.TextXAlignment = Enum.TextXAlignment.Left
+LblCleanCrate.TextColor3 = Color3.fromRGB(235, 240, 245)
+LblCleanCrate.Text = "ทิ้งปลาในลัง/ถัง"
+LblCleanCrate.Parent = RowCleanCrate
+
+local LblCleanCrateSub = Instance.new("TextLabel")
+LblCleanCrateSub.Size = UDim2.new(0.45, 0, 0, 16)
+LblCleanCrateSub.Position = UDim2.fromOffset(12, 23)
+LblCleanCrateSub.BackgroundTransparency = 1
+LblCleanCrateSub.Font = Enum.Font.Gotham
+LblCleanCrateSub.TextSize = 10
+LblCleanCrateSub.TextXAlignment = Enum.TextXAlignment.Left
+LblCleanCrateSub.TextColor3 = Color3.fromRGB(150, 160, 172)
+LblCleanCrateSub.Text = "ทิ้งตัวที่ราคาต่ำกว่าค่าที่ระบุ"
+LblCleanCrateSub.Parent = RowCleanCrate
+
+local CleanPriceBox = Instance.new("TextBox")
+CleanPriceBox.Size = UDim2.fromOffset(74, 26)
+CleanPriceBox.Position = UDim2.new(1, -140, 0.5, -13)
+CleanPriceBox.BackgroundColor3 = Color3.fromRGB(24, 28, 34)
+CleanPriceBox.Font = Enum.Font.GothamBold
+CleanPriceBox.TextSize = 12
+CleanPriceBox.TextColor3 = Color3.fromRGB(245, 248, 250)
+CleanPriceBox.PlaceholderText = "ราคา"
+CleanPriceBox.PlaceholderColor3 = Color3.fromRGB(120, 130, 140)
+CleanPriceBox.ClearTextOnFocus = false
+CleanPriceBox.Text = "฿" .. tostring(State.CrateCleanMinPrice)
+CleanPriceBox.Parent = RowCleanCrate
+addCorner(CleanPriceBox, 6)
+
+-- Populate Advanced Species List from FishConfig.Species
+local speciesTable = FishConfig.Species or FishConfig
+local speciesList = {}
+for key, data in pairs(speciesTable) do
+	if type(data) == "table" and data.nameKey then
+		local okName, disp = pcall(Text.translate, data.nameKey)
+		local pKg = tonumber(data.pricePerKg) or 0
+		local wMin = (type(data.weight) == "table" and tonumber(data.weight.min)) or 0
+		local wMax = (type(data.weight) == "table" and tonumber(data.weight.max)) or 0
+		local minP = math.floor(pKg * wMin + 0.5)
+		local maxP = math.floor(pKg * wMax + 0.5)
+		table.insert(speciesList, {
+			key = key,
+			name = (okName and type(disp) == "string" and disp ~= "") and disp or tostring(key),
+			minP = minP,
+			maxP = maxP,
+			iconId = FishIcons[data.nameKey],
+		})
+	end
+end
+table.sort(speciesList, function(a, b)
+	if a.minP ~= b.minP then
+		return a.minP < b.minP
+	end
+	if a.maxP ~= b.maxP then
+		return a.maxP < b.maxP
+	end
+	return a.name < b.name
+end)
+
+local SpeciesCards = {}
+for idx, sp in ipairs(speciesList) do
+	local card = Instance.new("TextButton")
+	card.LayoutOrder = idx
+	card.BackgroundColor3 = Color3.fromRGB(30, 35, 41)
+	card.Text = ""
+	card.AutoButtonColor = false
+	card.Parent = AdvGridScroll
+	addCorner(card, 7)
+	local cardStroke = addStroke(card, Color3.fromRGB(48, 56, 66), 1)
+
+	local icon = Instance.new("ImageLabel")
+	icon.Size = UDim2.fromOffset(24, 24)
+	icon.Position = UDim2.fromOffset(6, 5)
+	icon.BackgroundTransparency = 1
+	icon.ScaleType = Enum.ScaleType.Fit
+	icon.Image = sp.iconId and ("rbxassetid://" .. tostring(sp.iconId)) or ""
+	icon.Parent = card
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(1, -92, 1, 0)
+	nameLbl.Position = UDim2.fromOffset(34, 0)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.TextSize = 11
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLbl.TextColor3 = Color3.fromRGB(230, 236, 242)
+	nameLbl.Text = sp.name
+	nameLbl.Parent = card
+
+	local priceLbl = Instance.new("TextLabel")
+	priceLbl.Size = UDim2.fromOffset(54, 34)
+	priceLbl.Position = UDim2.new(1, -58, 0, 0)
+	priceLbl.BackgroundTransparency = 1
+	priceLbl.Font = Enum.Font.Gotham
+	priceLbl.TextSize = 10
+	priceLbl.TextXAlignment = Enum.TextXAlignment.Right
+	priceLbl.TextColor3 = Color3.fromRGB(165, 175, 185)
+	priceLbl.Text = string.format("฿%d–%d", sp.minP, sp.maxP)
+	priceLbl.Parent = card
+
+	local function refreshCard()
+		local sel = State.SelectedSpecies[sp.key] == true
+		card.BackgroundColor3 = sel and Color3.fromRGB(24, 62, 42) or Color3.fromRGB(30, 35, 41)
+		cardStroke.Color = sel and Color3.fromRGB(70, 200, 120) or Color3.fromRGB(48, 56, 66)
+		nameLbl.TextColor3 = sel and Color3.fromRGB(150, 248, 175) or Color3.fromRGB(230, 236, 242)
+	end
+	refreshCard()
+
+	table.insert(SpeciesCards, {
+		card = card,
+		nameLower = sp.name:lower(),
+		keyLower = tostring(sp.key):lower(),
+	})
+
+	table.insert(Connections, card.MouseButton1Click:Connect(function()
+		if State.Destroyed then
+			return
+		end
+		State.SelectedSpecies[sp.key] = not State.SelectedSpecies[sp.key]
+		refreshCard()
+		refreshSummaryAndUI()
+		saveConfig()
+	end))
+end
+
+local function applySpeciesSearch()
+	local q = (State.SearchQuery or ""):lower()
+	for _, item in ipairs(SpeciesCards) do
+		if q == "" then
+			item.card.Visible = true
+		else
+			item.card.Visible = (item.nameLower:find(q, 1, true) ~= nil) or (item.keyLower:find(q, 1, true) ~= nil)
+		end
+	end
+end
+
+-- Footer: Released count + Start/Stop button
+local ReleasedLabel = Instance.new("TextLabel")
+ReleasedLabel.Size = UDim2.new(1, -24, 0, 18)
+ReleasedLabel.Position = UDim2.fromOffset(12, 548)
+ReleasedLabel.BackgroundTransparency = 1
+ReleasedLabel.Font = Enum.Font.Gotham
+ReleasedLabel.TextSize = 11
+ReleasedLabel.TextXAlignment = Enum.TextXAlignment.Right
+ReleasedLabel.TextColor3 = Color3.fromRGB(155, 165, 175)
+ReleasedLabel.Text = "ปล่อยไปแล้วรอบนี้ 0 ตัว"
+ReleasedLabel.Parent = Main
+
+local StartBtn = Instance.new("TextButton")
+StartBtn.Size = UDim2.new(1, -24, 0, 40)
+StartBtn.Position = UDim2.fromOffset(12, 570)
+StartBtn.BackgroundColor3 = Color3.fromRGB(46, 165, 100)
+StartBtn.Font = Enum.Font.GothamBold
+StartBtn.TextSize = 14
+StartBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+StartBtn.Text = "เริ่มตกออโต้"
+StartBtn.Parent = Main
+addCorner(StartBtn, 9)
+addStroke(StartBtn, Color3.fromRGB(95, 225, 150), 1)
+
+local function fmtComma(n)
+	local s = tostring(math.floor((tonumber(n) or 0) + 0.5))
+	local k
+	while true do
+		s, k = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+		if k == 0 then
+			break
+		end
+	end
+	return s
+end
+
+local function fmtDur(sec)
+	sec = math.max(0, math.floor(sec or 0))
+	local h = math.floor(sec / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = sec % 60
+	if h > 0 then
+		return string.format("%d:%02d:%02d", h, m, s)
+	end
+	return string.format("%d:%02d", m, s)
+end
+
+local function refreshCounterPage()
+	local elapsed = math.max(1, os.clock() - State.SessionStartClock)
+	local activeSec = State.AutoActiveSeconds
+	if State.Enabled and State.LastAutoTick then
+		activeSec += (os.clock() - State.LastAutoTick)
+	end
+
+	local perHour = math.floor((State.KeptValue / elapsed) * 3600 + 0.5)
+	CardLeftVal.Text = "฿" .. fmtComma(perHour)
+	CardLeftSub.Text = "ราคาดิบ ฿" .. fmtComma(perHour) .. " / ชม."
+	CardRightVal.Text = "฿" .. fmtComma(State.KeptValue)
+	CardRightSub.Text = "ราคาดิบ ฿" .. fmtComma(State.KeptValue)
+
+	local tInfo = os.date("*t", State.SessionStartTime)
+	StartTimeLbl.Text = string.format("เริ่มนับ %02d:%02d น.", tInfo.hour, tInfo.min)
+	ElapsedLbl.Text = "ผ่านไป " .. fmtDur(elapsed)
+	AutoTimeLbl.Text = "ออโต้จริง " .. fmtDur(activeSec)
+	TimeBarFill.Size = UDim2.new(math.clamp(activeSec / elapsed, 0, 1), 0, 1, 0)
+
+	local curBucketIdx = math.min(12, math.floor(math.max(0, os.clock() - State.SessionStartClock) / 900) + 1)
+	ChartCurLbl.Text = string.format("ช่วงที่ %d: ฿%s", curBucketIdx, fmtComma(State.Buckets15m[curBucketIdx] or 0))
+
+	local maxBucket = 1
+	for i = 1, 12 do
+		local v = State.Buckets15m[i] or 0
+		if v > maxBucket then
+			maxBucket = v
+		end
+	end
+	for i = 1, 12 do
+		local v = State.Buckets15m[i] or 0
+		local ratio = math.clamp(v / maxBucket, 0, 1)
+		local px = (v > 0) and math.max(4, math.floor(ratio * 42)) or 2
+		ChartBars[i].Size = UDim2.new(1, 0, 0, px)
+		ChartBars[i].Position = UDim2.new(0, 0, 1, -px)
+		ChartBars[i].BackgroundColor3 = (v > 0) and Color3.fromRGB(240, 245, 250) or Color3.fromRGB(62, 70, 80)
+	end
+
+	CaughtTotalLbl.Text = string.format("ตก %d ตัว", State.CaughtCount)
+	KeptRelLbl.Text = string.format("เก็บ %d · ปล่อย %d", State.KeptCount, State.ReleasedCount)
+	local kRatio = (State.CaughtCount > 0) and (State.KeptCount / State.CaughtCount) or 1
+	RatioBarFill.Size = UDim2.new(math.clamp(kRatio, 0, 1), 0, 1, 0)
+
+	for _, child in ipairs(CListScroll:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+
+	local srcMap = (State.CounterTab == "Kept") and State.KeptBySpecies or State.ReleasedBySpecies
+	local rows = {}
+	for _, entry in pairs(srcMap) do
+		table.insert(rows, entry)
+	end
+	table.sort(rows, function(a, b)
+		if a.total ~= b.total then
+			return a.total > b.total
+		end
+		return a.count > b.count
+	end)
+
+	CSpeciesCountLbl.Text = string.format("%d ชนิด · เรียงตามเงิน", #rows)
+	local topTotal = (#rows > 0 and rows[1].total > 0) and rows[1].total or 1
+
+	for idx, r in ipairs(rows) do
+		local item = Instance.new("Frame")
+		item.Size = UDim2.new(1, -4, 0, 42)
+		item.BackgroundColor3 = Color3.fromRGB(26, 31, 37)
+		item.LayoutOrder = idx
+		item.Parent = CListScroll
+		addCorner(item, 6)
+
+		local ic = Instance.new("ImageLabel")
+		ic.Size = UDim2.fromOffset(26, 26)
+		ic.Position = UDim2.fromOffset(6, 5)
+		ic.BackgroundTransparency = 1
+		ic.ScaleType = Enum.ScaleType.Fit
+		ic.Image = r.iconId and ("rbxassetid://" .. tostring(r.iconId)) or ""
+		ic.Parent = item
+
+		local nm = Instance.new("TextLabel")
+		nm.Size = UDim2.new(0.5, -20, 0, 20)
+		nm.Position = UDim2.fromOffset(38, 4)
+		nm.BackgroundTransparency = 1
+		nm.Font = Enum.Font.GothamBold
+		nm.TextSize = 12
+		nm.TextXAlignment = Enum.TextXAlignment.Left
+		nm.TextTruncate = Enum.TextTruncate.AtEnd
+		nm.TextColor3 = Color3.fromRGB(235, 240, 245)
+		nm.Text = r.name
+		nm.Parent = item
+
+		local valLbl = Instance.new("TextLabel")
+		valLbl.Size = UDim2.new(0.5, -16, 0, 18)
+		valLbl.Position = UDim2.new(0.5, 8, 0, 3)
+		valLbl.BackgroundTransparency = 1
+		valLbl.Font = Enum.Font.GothamBold
+		valLbl.TextSize = 11
+		valLbl.TextXAlignment = Enum.TextXAlignment.Right
+		valLbl.TextColor3 = Color3.fromRGB(240, 244, 248)
+		valLbl.Text = string.format("%d ตัว ฿%s", r.count, fmtComma(r.total))
+		valLbl.Parent = item
+
+		local avgLbl = Instance.new("TextLabel")
+		avgLbl.Size = UDim2.new(0.5, -16, 0, 14)
+		avgLbl.Position = UDim2.new(0.5, 8, 0, 20)
+		avgLbl.BackgroundTransparency = 1
+		avgLbl.Font = Enum.Font.Gotham
+		avgLbl.TextSize = 10
+		avgLbl.TextXAlignment = Enum.TextXAlignment.Right
+		avgLbl.TextColor3 = Color3.fromRGB(150, 160, 172)
+		avgLbl.Text = string.format("(เฉลี่ยตัวละ ฿%s)", fmtComma(r.total / math.max(1, r.count)))
+		avgLbl.Parent = item
+
+		local barBg = Instance.new("Frame")
+		barBg.Size = UDim2.new(1, -46, 0, 4)
+		barBg.Position = UDim2.fromOffset(38, 35)
+		barBg.BackgroundColor3 = Color3.fromRGB(45, 52, 60)
+		barBg.Parent = item
+		addCorner(barBg, 2)
+
+		local barFill = Instance.new("Frame")
+		barFill.Size = UDim2.new(math.clamp(r.total / topTotal, 0.02, 1), 0, 1, 0)
+		barFill.BackgroundColor3 = Color3.fromRGB(245, 248, 250)
+		barFill.Parent = barBg
+		addCorner(barFill, 2)
+	end
+
+	-- Top earner across Kept
+	local bestName, bestTotal = "-", 0
+	for _, entry in pairs(State.KeptBySpecies) do
+		if entry.total > bestTotal then
+			bestTotal = entry.total
+			bestName = entry.name
+		end
+	end
+	local pct = (State.KeptValue > 0) and math.floor((bestTotal / State.KeptValue) * 100 + 0.5) or 0
+	TopEarnerLbl.Text = string.format("ทำเงินมากสุด: %s %d%% · ปล่อยไปรวม ฿%s (ดิบ)", bestName, pct, fmtComma(State.ReleasedValue))
+end
+
+local function refreshSummaryAndUI(status)
+	if status then
+		State.StatusText = status
+	end
+	StatusLabel.Text = string.format("สถานะ: %s", State.StatusText)
+	ReleasedLabel.Text = string.format("ปล่อยไปแล้วรอบนี้ %d ตัว", State.ReleasedCount)
+
+	if State.ShowCounter then
+		refreshCounterPage()
+	end
+
+	if not State.FilterEnabled then
+		SummaryMain.Text = "เก็บปลาทุกตัว (ปิดการคัด)"
+		SummaryMain.TextColor3 = Color3.fromRGB(242, 205, 110)
+		SummarySub.Text = "ไม่ปล่อยปลาอัตโนมัติ"
+		SummarySub.TextColor3 = Color3.fromRGB(105, 220, 135)
+	elseif State.Tab == "Advanced" then
+		local count = 0
+		for _, v in pairs(State.SelectedSpecies) do
+			if v then count += 1 end
+		end
+		SummaryMain.Text = string.format("ติ๊ก = เก็บทุกตัว · ติ๊กแล้ว %d ชนิด", count)
+		SummaryMain.TextColor3 = Color3.fromRGB(105, 220, 135)
+		if State.AdvMode == "Hunt" then
+			SummarySub.Text = "ชนิดอื่น: ปล่อยทั้งหมด (ยกเว้นกลุ่มเก็บเสมอ)"
+		else
+			local parts = {}
+			if State.MinPrice > 0 then
+				table.insert(parts, string.format("ราคามากกว่า ฿%d", State.MinPrice))
+			end
+			if State.MinWeight > 0 then
+				table.insert(parts, string.format("น้ำหนักมากกว่า %d กก.", State.MinWeight))
+			end
+			if #parts == 0 then
+				SummarySub.Text = "ชนิดอื่น: เก็บทุกตัว"
+			else
+				SummarySub.Text = "ชนิดอื่น: เก็บ " .. table.concat(parts, " และ ") .. " · นอกนั้นปล่อย"
+			end
+		end
+		SummarySub.TextColor3 = Color3.fromRGB(235, 240, 245)
+	else
+		local parts = {}
+		if State.MinPrice > 0 then
+			table.insert(parts, string.format("ราคามากกว่า ฿%d", State.MinPrice))
+		end
+		if State.MinWeight > 0 then
+			table.insert(parts, string.format("น้ำหนักมากกว่า %d กก.", State.MinWeight))
+		end
+		SummaryMain.TextColor3 = Color3.fromRGB(242, 205, 110)
+		SummarySub.TextColor3 = Color3.fromRGB(105, 220, 135)
+		if #parts == 0 then
+			SummaryMain.Text = "เก็บปลาทุกตัว"
+			SummarySub.Text = "ไม่ได้ตั้งขั้นต่ำราคา/น้ำหนัก"
+		else
+			SummaryMain.Text = "เก็บ " .. table.concat(parts, " และ ")
+			SummarySub.Text = "นอกนั้นปล่อย"
+		end
+	end
+
+	if not PriceVal:IsFocused() then
+		PriceVal.Text = (State.MinPrice > 0) and ("฿" .. tostring(State.MinPrice)) or "ปิด"
+	end
+	PriceVal.TextColor3 = (State.MinPrice > 0) and Color3.fromRGB(245, 248, 250) or Color3.fromRGB(160, 170, 180)
+	if not WeightVal:IsFocused() then
+		WeightVal.Text = (State.MinWeight > 0) and (tostring(State.MinWeight) .. " กก.") or "ปิด"
+	end
+	WeightVal.TextColor3 = (State.MinWeight > 0) and Color3.fromRGB(245, 248, 250) or Color3.fromRGB(160, 170, 180)
+	if not CleanPriceBox:IsFocused() then
+		CleanPriceBox.Text = "฿" .. tostring(State.CrateCleanMinPrice)
+	end
+
+	if State.Enabled then
+		StartBtn.Text = "หยุดตกออโต้"
+		StartBtn.BackgroundColor3 = Color3.fromRGB(190, 62, 62)
+	else
+		StartBtn.Text = "เริ่มตกออโต้"
+		StartBtn.BackgroundColor3 = Color3.fromRGB(46, 155, 95)
+	end
+end
+
+makeToggle(RowFilter, State.FilterEnabled, function(v)
+	State.FilterEnabled = v
+	refreshSummaryAndUI()
+	saveConfig()
+end)
+
+makeToggle(RowCrate, State.FullToCrate, function(v)
+	State.FullToCrate = v
+	refreshSummaryAndUI()
+	saveConfig()
+end)
+
+makeToggle(RowCleanCrate, State.AutoCleanCrate, function(v)
+	State.AutoCleanCrate = v
+	refreshSummaryAndUI(v and ("เปิดทิ้งปลาในลัง/ถัง (< ฿" .. tostring(State.CrateCleanMinPrice) .. ")") or "ปิดทิ้งปลาในลัง/ถัง")
+	saveConfig()
+end)
+
+table.insert(Connections, PriceVal.Focused:Connect(function()
+	PriceVal.Text = (State.MinPrice > 0) and tostring(State.MinPrice) or ""
+end))
+table.insert(Connections, PriceVal.FocusLost:Connect(function()
+	local num = tonumber((PriceVal.Text:gsub("[^%d%.]", "")))
+	if num then
+		State.MinPrice = math.max(0, math.floor(num + 0.5))
+	end
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+table.insert(Connections, WeightVal.Focused:Connect(function()
+	WeightVal.Text = (State.MinWeight > 0) and tostring(State.MinWeight) or ""
+end))
+table.insert(Connections, WeightVal.FocusLost:Connect(function()
+	local num = tonumber((WeightVal.Text:gsub("[^%d%.]", "")))
+	if num then
+		State.MinWeight = math.max(0, math.floor(num + 0.5))
+	end
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+table.insert(Connections, CleanPriceBox.Focused:Connect(function()
+	CleanPriceBox.Text = tostring(State.CrateCleanMinPrice)
+end))
+table.insert(Connections, CleanPriceBox.FocusLost:Connect(function()
+	local num = tonumber((CleanPriceBox.Text:gsub("[^%d%.]", "")))
+	if num then
+		State.CrateCleanMinPrice = math.max(0, math.floor(num + 0.5))
+	end
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+
+table.insert(Connections, PriceMinus.MouseButton1Click:Connect(function()
+	State.MinPrice = math.max(0, State.MinPrice - 50)
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+table.insert(Connections, PricePlus.MouseButton1Click:Connect(function()
+	State.MinPrice = State.MinPrice + 50
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+table.insert(Connections, WeightMinus.MouseButton1Click:Connect(function()
+	State.MinWeight = math.max(0, State.MinWeight - 5)
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+table.insert(Connections, WeightPlus.MouseButton1Click:Connect(function()
+	State.MinWeight = State.MinWeight + 5
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+
+local function applyTabVisuals()
+	local isAdv = (State.Tab == "Advanced")
+	NormalPage.Visible = (not State.ShowCounter) and (not isAdv)
+	AdvPage.Visible = (not State.ShowCounter) and isAdv
+	if isAdv then
+		AdvTabBtn.BackgroundTransparency = 0
+		AdvTabBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+		AdvTabBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+		NormalTabBtn.BackgroundTransparency = 1
+		NormalTabBtn.TextColor3 = Color3.fromRGB(200, 208, 218)
+	else
+		NormalTabBtn.BackgroundTransparency = 0
+		NormalTabBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+		NormalTabBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+		AdvTabBtn.BackgroundTransparency = 1
+		AdvTabBtn.TextColor3 = Color3.fromRGB(200, 208, 218)
+	end
+
+	local isHunt = (State.AdvMode == "Hunt")
+	if isHunt then
+		AdvHuntBtn.BackgroundTransparency = 0
+		AdvHuntBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+		AdvHuntBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+		AdvAddBtn.BackgroundTransparency = 1
+		AdvAddBtn.TextColor3 = Color3.fromRGB(185, 195, 205)
+	else
+		AdvAddBtn.BackgroundTransparency = 0
+		AdvAddBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+		AdvAddBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+		AdvHuntBtn.BackgroundTransparency = 1
+		AdvHuntBtn.TextColor3 = Color3.fromRGB(185, 195, 205)
+	end
+end
+
+applyTabVisuals()
+
+table.insert(Connections, NormalTabBtn.MouseButton1Click:Connect(function()
+	State.Tab = "Normal"
+	applyTabVisuals()
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+
+table.insert(Connections, AdvTabBtn.MouseButton1Click:Connect(function()
+	State.Tab = "Advanced"
+	applyTabVisuals()
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+
+table.insert(Connections, AdvAddBtn.MouseButton1Click:Connect(function()
+	State.AdvMode = "Add"
+	applyTabVisuals()
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+
+table.insert(Connections, AdvHuntBtn.MouseButton1Click:Connect(function()
+	State.AdvMode = "Hunt"
+	applyTabVisuals()
+	refreshSummaryAndUI()
+	saveConfig()
+end))
+
+table.insert(Connections, SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	State.SearchQuery = SearchBox.Text
+	applySpeciesSearch()
+end))
+
+local function setCounterView(show)
+	State.ShowCounter = show
+	CounterPage.Visible = show
+	StatusBanner.Visible = not show
+	TabBar.Visible = not show
+	SummaryBox.Visible = not show
+	NormalPage.Visible = (not show) and (State.Tab == "Normal")
+	AdvPage.Visible = (not show) and (State.Tab == "Advanced")
+	ReleasedLabel.Visible = not show
+	StartBtn.Visible = not show
+
+	Title.Text = show and "ตัวนับการตก" or "ตกออโต้: คัดปลา"
+	StartTimeLbl.Visible = show
+	CounterBtn.Text = show and "< คัดปลา" or "ตัวนับ"
+
+	if show then
+		refreshCounterPage()
+	end
+end
+
+table.insert(Connections, CounterBtn.MouseButton1Click:Connect(function()
+	setCounterView(not State.ShowCounter)
+end))
+
+table.insert(Connections, CKeptBtn.MouseButton1Click:Connect(function()
+	State.CounterTab = "Kept"
+	CKeptBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+	CKeptBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+	CRelBtn.BackgroundColor3 = Color3.fromRGB(36, 42, 50)
+	CRelBtn.TextColor3 = Color3.fromRGB(190, 200, 210)
+	refreshCounterPage()
+end))
+
+table.insert(Connections, CRelBtn.MouseButton1Click:Connect(function()
+	State.CounterTab = "Released"
+	CRelBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 250)
+	CRelBtn.TextColor3 = Color3.fromRGB(20, 24, 28)
+	CKeptBtn.BackgroundColor3 = Color3.fromRGB(36, 42, 50)
+	CKeptBtn.TextColor3 = Color3.fromRGB(190, 200, 210)
+	refreshCounterPage()
+end))
+
+table.insert(Connections, ResetCounterBtn.MouseButton1Click:Connect(function()
+	State.CaughtCount = 0
+	State.KeptCount = 0
+	State.ReleasedCount = 0
+	State.KeptValue = 0
+	State.ReleasedValue = 0
+	State.SessionStartClock = os.clock()
+	State.SessionStartTime = os.time()
+	State.AutoActiveSeconds = 0
+	State.LastAutoTick = State.Enabled and os.clock() or nil
+	table.clear(State.KeptBySpecies)
+	table.clear(State.ReleasedBySpecies)
+	table.clear(State.Buckets15m)
+	refreshSummaryAndUI()
+end))
+
+table.insert(Connections, CloseBtn.MouseButton1Click:Connect(function()
+	Main.Visible = false
+	MiniBtn.Visible = true
+end))
+
+table.insert(Connections, MiniBtn.MouseButton1Click:Connect(function()
+	MiniBtn.Visible = false
+	Main.Visible = true
+end))
+
+table.insert(Connections, UserInputService.InputBegan:Connect(function(input)
+	if State.Destroyed then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() ~= nil then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+		ScreenGui.Enabled = not ScreenGui.Enabled
+	end
+end))
+
+-- Background Anti-AFK (prevents 20-minute idle kick without rejoining)
+table.insert(Connections, LocalPlayer.Idled:Connect(function()
+	if State.Destroyed then
+		return
+	end
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+end))
+
+-- Fishing Core Logic
+local function isRodTool(item)
+	if not item or not item:IsA("Tool") then
+		return false
+	end
+	if item:GetAttribute("RodLevel") ~= nil or item:GetAttribute("RodId") ~= nil or item:GetAttribute("CastState") ~= nil then
+		return true
+	end
+	local lowerName = item.Name:lower()
+	return (lowerName:find("rod") ~= nil) or (item.Name:find("เบ็ด") ~= nil)
+end
+
+local function findRod()
+	local char = LocalPlayer.Character
+	if not char then
+		return nil
+	end
+
+	local equipped = char:FindFirstChildOfClass("Tool")
+	local bestRod = isRodTool(equipped) and equipped or nil
+	local bestLevel = bestRod and (tonumber(bestRod:GetAttribute("RodLevel")) or 0) or -1
+
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if isRodTool(item) then
+				local lv = tonumber(item:GetAttribute("RodLevel")) or 0
+				if not bestRod or lv > bestLevel then
+					bestRod = item
+					bestLevel = lv
+				end
+			end
+		end
+	end
+
+	if bestRod and bestRod.Parent ~= char then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum:EquipTool(bestRod)
+			task.wait(0.2)
+		end
+	end
+
+	return bestRod
+end
+
+local function getAimDirection()
+	local char = LocalPlayer.Character
+	local cam = Workspace.CurrentCamera
+	local lookDir = Vector3.new(0, 0, -1)
+
+	if cam then
+		local v = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
+		if v.Magnitude >= 0.001 then
+			lookDir = v.Unit
+		end
+	elseif char and char:FindFirstChild("HumanoidRootPart") then
+		lookDir = char.HumanoidRootPart.CFrame.LookVector
+	end
+
+	local ok, aimDir = pcall(CastRules.aimFor, LocalPlayer, char, lookDir)
+	if ok and aimDir then
+		return aimDir
+	end
+	return lookDir
+end
+
+local function solveReel(params)
+	local sim = ReelSim.new(params)
+	local maxSteps = ReelSim.maxSteps(params)
+	local trace = {}
+	local hold = false
+
+	while sim.steps < maxSteps do
+		local zoneCenter = sim.zonePos + (sim.zs * 0.5)
+		local targetPos = sim.fishPos
+		local desiredHold = hold
+
+		if sim.p.v2 and sim.tension and sim.tension > 0.78 then
+			desiredHold = false
+		elseif zoneCenter < targetPos - 0.008 then
+			desiredHold = true
+		elseif zoneCenter > targetPos + 0.008 then
+			desiredHold = false
+		end
+
+		if desiredHold ~= hold then
+			if #trace < ReelSim.MAX_TOGGLES then
+				table.insert(trace, sim.steps)
+				hold = desiredHold
+			end
+		end
+
+		ReelSim.step(sim, hold)
+
+		if sim.broken or sim.progress <= -ReelSim.TOLERANCE then
+			return false, trace, sim.steps
+		end
+
+		if sim.progress >= 1 - ReelSim.TOLERANCE then
+			local okReplay = ReelSim.replay(params, trace, sim.steps)
+			return okReplay, trace, sim.steps
+		end
+	end
+
+	return false, trace, sim.steps
+end
+
+local function getFishMetrics(fish)
+	local weight = tonumber(fish.weightKg or fish.weight or fish.kg) or 0
+	local price = tonumber(fish.price or fish.value) or 0
+	if price == 0 and FishMath and type(FishMath.catchPrice) == "function" then
+		local okP, calcP = pcall(FishMath.catchPrice, fish)
+		if okP and tonumber(calcP) then
+			price = tonumber(calcP)
+		end
+	end
+
+	local speciesKey = fish.species or fish.kind or fish.key
+	local spData = speciesKey and ((FishConfig.Species and FishConfig.Species[speciesKey]) or FishConfig[speciesKey]) or nil
+	if price == 0 and spData and tonumber(spData.pricePerKg) then
+		price = math.floor(tonumber(spData.pricePerKg) * weight + 0.5)
+	end
+	local rarity = tostring(fish.rarity or (spData and spData.rarity) or ""):lower()
+	local mutation = tostring(fish.mutation or ""):lower()
+
+	local isGold = (mutation == "gold" or fish.gold == true)
+	local isRainbow = (mutation == "rainbow" or fish.rainbow == true)
+	local isNew = (fish.isNew == true or fish.new == true)
+	local isLegend = (rarity:find("legend") ~= nil or rarity:find("myth") ~= nil)
+
+	return {
+		id = fish.id,
+		speciesKey = speciesKey,
+		price = price,
+		weight = weight,
+		isGold = isGold,
+		isRainbow = isRainbow,
+		isNew = isNew,
+		isLegend = isLegend,
+		isBig = (weight > 30),
+	}
+end
+
+local function shouldKeepFish(m)
+	if not State.FilterEnabled then
+		return true
+	end
+	if State.AlwaysKeep.Gold and m.isGold then
+		return true
+	end
+	if State.AlwaysKeep.Rainbow and m.isRainbow then
+		return true
+	end
+	if State.AlwaysKeep.New and m.isNew then
+		return true
+	end
+	if State.AlwaysKeep.Legend and m.isLegend then
+		return true
+	end
+
+	if State.Tab == "Advanced" then
+		if State.SelectedSpecies[m.speciesKey] == true then
+			return true
+		end
+		if State.AdvMode == "Hunt" then
+			return false
+		end
+	end
+
+	if State.MinPrice > 0 and m.price < State.MinPrice then
+		return false
+	end
+	if State.MinWeight > 0 and m.weight < State.MinWeight then
+		return false
+	end
+	return true
+end
+
+local function recordSpeciesStat(tbl, m)
+	local spKey = tostring(m.speciesKey or "Unknown")
+	local spInfo = (FishConfig.Species and FishConfig.Species[spKey]) or FishConfig[spKey]
+	local dispName = spKey
+	local iconId = nil
+	if type(spInfo) == "table" and spInfo.nameKey then
+		local okN, translated = pcall(Text.translate, spInfo.nameKey)
+		if okN and type(translated) == "string" and translated ~= "" then
+			dispName = translated
+		end
+		iconId = FishIcons[spInfo.nameKey]
+	end
+	local entry = tbl[spKey]
+	if not entry then
+		entry = { count = 0, total = 0, name = dispName, iconId = iconId }
+		tbl[spKey] = entry
+	end
+	entry.count += 1
+	entry.total += m.price
+end
+
+local function record15mBucket(amount)
+	local elapsed = math.max(0, os.clock() - State.SessionStartClock)
+	local idx = math.floor(elapsed / 900) + 1
+	if idx > 12 then
+		idx = 12
+	end
+	State.Buckets15m[idx] = (State.Buckets15m[idx] or 0) + amount
+end
+
+local ProcessedFishIds = {}
+
+local function releaseFishById(fishId)
+	local function tryRelease(targetId)
+		if not targetId then
+			return false
+		end
+		for attempt = 1, 4 do
+			local okRel, relRes = pcall(ReleaseHeldFish.InvokeServer, ReleaseHeldFish, "Release", targetId)
+			if okRel and type(relRes) == "table" then
+				if relRes.ok then
+					return true
+				end
+				if relRes.key == "TOO_FAST" then
+					task.wait(0.4)
+				elseif relRes.key == "HELD_EMPTY" then
+					return false
+				else
+					task.wait(0.25)
+				end
+			else
+				task.wait(0.25)
+			end
+		end
+		return false
+	end
+
+	task.wait(0.2)
+	if tryRelease(fishId) then
+		return true
+	end
+
+	local okInfo, infoRes = pcall(ReleaseHeldFish.InvokeServer, ReleaseHeldFish, "Info")
+	if okInfo and type(infoRes) == "table" and infoRes.ok and type(infoRes.data) == "table" and infoRes.data.id then
+		if tryRelease(infoRes.data.id) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function trySwapFish()
+	for _, where in ipairs({ "tie", "crate", "bike" }) do
+		for attempt = 1, 2 do
+			local okInfo, infoRes = pcall(HoldChoice.InvokeServer, HoldChoice, "Info", where)
+			if okInfo and type(infoRes) == "table" then
+				if infoRes.key == "TOO_FAST" then
+					task.wait(0.45)
+				elseif infoRes.ok and type(infoRes.data) == "table" then
+					local d = infoRes.data
+					if d.full and type(d.id) == "string" then
+						local heldP = tonumber(d.price) or 0
+						local outP = tonumber(d.outPrice) or 0
+						if heldP > outP then
+							task.wait(0.35)
+							local okSwap, swapRes = pcall(HoldChoice.InvokeServer, HoldChoice, "Swap", where, d.id)
+							if okSwap and type(swapRes) == "table" and swapRes.key == "TOO_FAST" then
+								task.wait(0.45)
+								okSwap, swapRes = pcall(HoldChoice.InvokeServer, HoldChoice, "Swap", where, d.id)
+							end
+							if okSwap and type(swapRes) == "table" and swapRes.ok then
+								return true, where
+							end
+						end
+					end
+					break
+				else
+					break
+				end
+			else
+				break
+			end
+		end
+		task.wait(0.35)
+	end
+	return false, nil
+end
+
+local function cleanBucketByFilter()
+	if not State.FilterEnabled then
+		return
+	end
+	local okList, listRes = pcall(FishBucket.InvokeServer, FishBucket, "List")
+	if not okList or type(listRes) ~= "table" or not listRes.ok or type(listRes.data) ~= "table" then
+		return
+	end
+	local items = listRes.data.items
+	if type(items) ~= "table" then
+		return
+	end
+	for _, item in ipairs(items) do
+		if State.Destroyed or not State.Enabled then
+			break
+		end
+		if type(item) == "table" and item.id then
+			local m = getFishMetrics(item)
+			if not shouldKeepFish(m) then
+				local okTake, takeRes = pcall(FishBucket.InvokeServer, FishBucket, "TakeOut", m.id)
+				if okTake and type(takeRes) == "table" and takeRes.ok then
+					if releaseFishById(m.id) then
+						State.ReleasedCount += 1
+						State.ReleasedValue += m.price
+						recordSpeciesStat(State.ReleasedBySpecies, m)
+					end
+				end
+			end
+		end
+	end
+end
+
+local function takeWithRetry(remoteObj, actionName, fishId)
+	for attempt = 1, 3 do
+		local okTake, takeRes = pcall(remoteObj.InvokeServer, remoteObj, actionName, fishId)
+		if okTake and type(takeRes) == "table" then
+			if takeRes.ok then
+				return true
+			end
+			if takeRes.key == "TOO_FAST" then
+				task.wait(0.5)
+			else
+				return false
+			end
+		else
+			return false
+		end
+	end
+	return false
+end
+
+local function cleanStoredFishByMinPrice(minPrice)
+	if State.CleaningCrate or State.Destroyed or not State.AutoCleanCrate then
+		return
+	end
+	State.CleaningCrate = true
+
+	local boatTargets = {}
+	local okBoat, boatRes = pcall(StoreView.InvokeServer, StoreView, "Boat")
+	if okBoat and type(boatRes) == "table" and boatRes.ok and type(boatRes.data) == "table" and type(boatRes.data.crates) == "table" then
+		for _, crate in ipairs(boatRes.data.crates) do
+			if type(crate) == "table" then
+				for _, item in ipairs(crate) do
+					if type(item) == "table" and item.id then
+						local m = getFishMetrics(item)
+						if m.price < minPrice then
+							table.insert(boatTargets, { id = item.id, m = m })
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local bucketTargets = {}
+	local okBucket, bucketRes = pcall(FishBucket.InvokeServer, FishBucket, "List")
+	if okBucket and type(bucketRes) == "table" and bucketRes.ok and type(bucketRes.data) == "table" and type(bucketRes.data.items) == "table" then
+		for _, item in ipairs(bucketRes.data.items) do
+			if type(item) == "table" and item.id then
+				local m = getFishMetrics(item)
+				if m.price < minPrice then
+					table.insert(bucketTargets, { id = item.id, m = m })
+				end
+			end
+		end
+	end
+
+	if #boatTargets == 0 and #bucketTargets == 0 then
+		State.CleaningCrate = false
+		return
+	end
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum:UnequipTools()
+		task.wait(0.3)
+	end
+
+	for _, t in ipairs(boatTargets) do
+		if State.Destroyed or not State.AutoCleanCrate then break end
+		if takeWithRetry(StoreView, "BoatTake", t.id) then
+			if releaseFishById(t.id) then
+				State.ReleasedCount += 1
+				State.ReleasedValue += t.m.price
+				recordSpeciesStat(State.ReleasedBySpecies, t.m)
+				refreshSummaryAndUI(string.format("ทิ้งจากลังแล้ว (฿%d)", t.m.price))
+			end
+			task.wait(0.45 + math.random() * 0.2)
+		end
+	end
+
+	for _, t in ipairs(bucketTargets) do
+		if State.Destroyed or not State.AutoCleanCrate then break end
+		if takeWithRetry(FishBucket, "TakeOut", t.id) then
+			if releaseFishById(t.id) then
+				State.ReleasedCount += 1
+				State.ReleasedValue += t.m.price
+				recordSpeciesStat(State.ReleasedBySpecies, t.m)
+				refreshSummaryAndUI(string.format("ทิ้งจากถังแล้ว (฿%d)", t.m.price))
+			end
+			task.wait(0.45 + math.random() * 0.2)
+		end
+	end
+
+	State.CleaningCrate = false
+end
+
+task.spawn(function()
+	while not State.Destroyed do
+		task.wait(1.5)
+		if not State.Destroyed and State.AutoCleanCrate and not State.Enabled and not State.CleaningCrate then
+			pcall(cleanStoredFishByMinPrice, State.CrateCleanMinPrice)
+		end
+	end
+end)
+
+local function humanWait(minSec, maxSec)
+	local t = minSec + math.random() * (maxSec - minSec)
+	task.wait(t)
+end
+
+local function hasHeldFish()
+	local char = LocalPlayer.Character
+	if not char then
+		return false
+	end
+	return (char:FindFirstChild("HeldFish") ~= nil) or (char:FindFirstChild("HeldFish2") ~= nil)
+end
+
+local function clearHeldFishBeforeCast()
+	if not hasHeldFish() then
+		return
+	end
+	humanWait(0.35, 0.6)
+	if State.BigFishModes.Swap then
+		if trySwapFish() then
+			humanWait(0.45, 0.75)
+			if not hasHeldFish() then
+				return
+			end
+		end
+		humanWait(0.35, 0.55)
+	end
+	local okPut, putRes = pcall(FishBucket.InvokeServer, FishBucket, "Put")
+	if okPut and type(putRes) == "table" and putRes.ok then
+		humanWait(0.45, 0.75)
+		if not hasHeldFish() then
+			return
+		end
+	end
+	if State.FullToCrate then
+		humanWait(0.4, 0.7)
+		local okCrate, crateRes = pcall(BoatCrate.InvokeServer, BoatCrate, "Put")
+		if okCrate and type(crateRes) == "table" and crateRes.ok then
+			humanWait(0.45, 0.75)
+			if not hasHeldFish() then
+				return
+			end
+		end
+	end
+	humanWait(0.4, 0.65)
+	if releaseFishById(nil) then
+		State.ReleasedCount += 1
+		refreshSummaryAndUI("ปล่อยปลาค้างในมือ (เต็ม/สลับไม่ได้)")
+	end
+end
+
+local function handleCaughtFish(fish)
+	if type(fish) ~= "table" then
+		return
+	end
+	if fish.id and ProcessedFishIds[fish.id] then
+		return
+	end
+	if fish.id then
+		ProcessedFishIds[fish.id] = true
+	end
+	State.CaughtCount += 1
+	local m = getFishMetrics(fish)
+	humanWait(0.45, 0.85)
+
+	if m.isBig then
+		local bm = State.BigFishModes
+		local handled = false
+
+		if bm.Tie and State.FullToCrate then
+			local okCrate, crateRes = pcall(BoatCrate.InvokeServer, BoatCrate, "Put")
+			if okCrate and type(crateRes) == "table" and crateRes.ok then
+				handled = true
+				State.KeptCount += 1
+				State.KeptValue += m.price
+				recordSpeciesStat(State.KeptBySpecies, m)
+				record15mBucket(m.price)
+				refreshSummaryAndUI("ผูก/เก็บปลาใหญ่แล้ว")
+				return
+			end
+			humanWait(0.35, 0.6)
+		end
+
+		if not handled and bm.Swap then
+			if trySwapFish() then
+				handled = true
+				State.KeptCount += 1
+				State.KeptValue += m.price
+				recordSpeciesStat(State.KeptBySpecies, m)
+				record15mBucket(m.price)
+				refreshSummaryAndUI("สลับปลาใหญ่แล้ว")
+				return
+			end
+		end
+
+		if not handled and (bm.Release or hasHeldFish()) then
+			if releaseFishById(m.id) then
+				State.ReleasedCount += 1
+				State.ReleasedValue += m.price
+				recordSpeciesStat(State.ReleasedBySpecies, m)
+				refreshSummaryAndUI("ปล่อยปลาใหญ่ (เต็ม/ไม่มีตัวสลับ)")
+				return
+			end
+		end
+	end
+
+	if not shouldKeepFish(m) then
+		if releaseFishById(m.id) then
+			State.ReleasedCount += 1
+			State.ReleasedValue += m.price
+			recordSpeciesStat(State.ReleasedBySpecies, m)
+			refreshSummaryAndUI(string.format("ปล่อยปลา (฿%d | %.1f กก.)", m.price, m.weight))
+		else
+			refreshSummaryAndUI(string.format("ข้ามเก็บปลา (฿%d < ขั้นต่ำ)", m.price))
+		end
+		return
+	end
+
+	State.KeptCount += 1
+	State.KeptValue += m.price
+	recordSpeciesStat(State.KeptBySpecies, m)
+	record15mBucket(m.price)
+	local okPut, putRes = pcall(FishBucket.InvokeServer, FishBucket, "Put")
+	if State.FullToCrate and (not okPut or (type(putRes) == "table" and not putRes.ok)) then
+		humanWait(0.45, 0.75)
+		pcall(BoatCrate.InvokeServer, BoatCrate, "Put")
+		refreshSummaryAndUI("ถังเต็ม -> ส่งลงลังเรือ")
+		cleanBucketByFilter()
+		return
+	end
+	refreshSummaryAndUI(string.format("เก็บปลาแล้ว (฿%d | %.1f กก.)", m.price, m.weight))
+end
+
+table.insert(Connections, FishingEvent.OnClientEvent:Connect(function(eventType, payload)
+	if State.Destroyed then
+		return
+	end
+	if eventType == "Bite" and State.Enabled and type(payload) == "table" and payload.castId == State.ActiveCastId then
+		State.BiteSignal = true
+	elseif eventType == "Caught" and State.Enabled and type(payload) == "table" and payload.fish then
+		State.LastCaughtFish = payload.fish
+		State.LastCaughtGreat = payload.great == true
+		State.CaughtEventSeq += 1
+		task.spawn(handleCaughtFish, payload.fish)
+	end
+end))
+
+local function runLoop()
+	if State.Running then
+		return
+	end
+	State.Running = true
+
+	while State.Enabled and not State.Destroyed do
+		clearHeldFishBeforeCast()
+		if State.AutoCleanCrate then
+			pcall(cleanStoredFishByMinPrice, State.CrateCleanMinPrice)
+		end
+		local rod = findRod()
+		if not rod then
+			refreshSummaryAndUI("กรุณาถือคันเบ็ด")
+			task.wait(1)
+			continue
+		end
+
+		State.BiteSignal = false
+		State.ActiveCastId = nil
+		refreshSummaryAndUI("กำลังเหวี่ยงเบ็ด...")
+		humanWait(0.3, 0.6)
+
+		local okCast, castRes = pcall(function()
+			return CastLine:InvokeServer(1, getAimDirection())
+		end)
+
+		if not okCast or type(castRes) ~= "table" or not castRes.ok or not castRes.args or not castRes.args.castId then
+			refreshSummaryAndUI("เหวี่ยงไม่ติด ลองใหม่...")
+			pcall(function()
+				CancelCast:InvokeServer()
+			end)
+			task.wait(1.2)
+			continue
+		end
+
+		local castId = castRes.args.castId
+		State.ActiveCastId = castId
+		refreshSummaryAndUI("รอปลากินเหยื่อ...")
+
+		local waitStart = os.clock()
+		while State.Enabled and not State.Destroyed and not State.BiteSignal do
+			if rod.Parent ~= LocalPlayer.Character then
+				break
+			end
+			if rod:GetAttribute("CastState") == "Bite" then
+				State.BiteSignal = true
+				break
+			end
+			if os.clock() - waitStart > 25 then
+				break
+			end
+			task.wait(0.05)
+		end
+
+		if not State.Enabled or State.Destroyed or not State.BiteSignal then
+			pcall(function()
+				CancelCast:InvokeServer()
+			end)
+			task.wait(0.5)
+			continue
+		end
+
+		refreshSummaryAndUI("กำลังตวัดเบ็ด...")
+		humanWait(0.25, 0.55)
+		local okHook, hookRes = pcall(function()
+			return HookFish:InvokeServer(castId)
+		end)
+
+		if not okHook or type(hookRes) ~= "table" or not hookRes.ok then
+			refreshSummaryAndUI("ตวัดพลาด ลองใหม่...")
+			task.wait(0.8)
+			continue
+		end
+
+		local params = hookRes.args and hookRes.args.params
+		local solved, trace, totalSteps = false, {}, 0
+		if type(params) == "table" then
+			solved, trace, totalSteps = solveReel(params)
+		end
+
+		local step = nil
+		if type(params) == "table" and type(params.sur) == "table" and type(params.sur.step) == "number" then
+			step = params.sur.step
+		end
+
+		if not solved then
+			refreshSummaryAndUI("จำลองมินิเกมพลาด ลองใหม่...")
+			pcall(function()
+				MinigameResult:InvokeServer(castId, false, trace, totalSteps, step)
+			end)
+			task.wait(0.8)
+			continue
+		end
+
+		local simDuration = math.max(totalSteps * ReelSim.STEP + 0.45, 0.9)
+		refreshSummaryAndUI(string.format("กำลังเย่อปลา (%.1fs)...", simDuration))
+		task.wait(simDuration)
+
+		if not State.Enabled or State.Destroyed then
+			break
+		end
+
+		local okMini, miniRes = pcall(function()
+			return MinigameResult:InvokeServer(castId, true, trace, totalSteps, step)
+		end)
+
+		if okMini and type(miniRes) == "table" and miniRes.key == "TOO_FAST" then
+			task.wait(0.6)
+			okMini, miniRes = pcall(function()
+				return MinigameResult:InvokeServer(castId, true, trace, totalSteps, step)
+			end)
+		end
+
+		if okMini and type(miniRes) == "table" and miniRes.ok then
+			humanWait(0.7, 1.2)
+		else
+			local reason = (type(miniRes) == "table" and (miniRes.key or miniRes.msg)) or "ถูกปฏิเสธ"
+			refreshSummaryAndUI("ไม่สำเร็จ: " .. tostring(reason))
+		end
+
+		State.ActiveCastId = nil
+		humanWait(0.9, 1.5)
+	end
+
+	State.Running = false
+	refreshSummaryAndUI("พร้อมตกปลา")
+end
+
+table.insert(Connections, StartBtn.MouseButton1Click:Connect(function()
+	if State.Destroyed then
+		return
+	end
+	State.Enabled = not State.Enabled
+	if State.Enabled then
+		State.LastAutoTick = os.clock()
+		task.spawn(runLoop)
+	else
+		if State.LastAutoTick then
+			State.AutoActiveSeconds += (os.clock() - State.LastAutoTick)
+			State.LastAutoTick = nil
+		end
+	end
+	refreshSummaryAndUI()
+end))
+
+task.spawn(function()
+	while not State.Destroyed do
+		task.wait(1)
+		if not State.Destroyed and State.ShowCounter then
+			refreshCounterPage()
+		end
+	end
+end)
+
+env.SpinachAutoFishCleanup = function()
+	env.SpinachAntiReportActive = false
+	State.Destroyed = true
+	State.Enabled = false
+	for _, conn in ipairs(Connections) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(Connections)
+	pcall(function()
+		CancelCast:InvokeServer()
+	end)
+	if ScreenGui and ScreenGui.Parent then
+		ScreenGui:Destroy()
+	end
+end
+
+refreshSummaryAndUI("พร้อมตกปลา")
