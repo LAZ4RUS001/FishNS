@@ -1,5 +1,5 @@
 -- AutoFishing_NativeSoutherner.lua
-local env = (getgenv and getgenv()) or _G
+local env = (type(getgenv) == "function" and getgenv()) or _G
 if type(env.SpinachAutoFishCleanup) == "function" then
 	pcall(env.SpinachAutoFishCleanup)
 	env.SpinachAutoFishCleanup = nil
@@ -13,7 +13,7 @@ local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 
-local LocalPlayer = Players.LocalPlayer
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Remotes = require(Shared:WaitForChild("Remotes"))
 local CastRules = require(Shared:WaitForChild("CastRules"))
@@ -72,6 +72,16 @@ if not env.SpinachAntiReportHooked then
 				return oldFire(self, ...)
 			end)
 			sampleRE:Destroy()
+
+			local sampleRF = Instance.new("RemoteFunction")
+			local oldInvoke
+			oldInvoke = hookfunction(sampleRF.InvokeServer, function(self, ...)
+				if env.SpinachAntiReportActive and typeof(self) == "Instance" and BlockedReportNames[self.Name] then
+					return nil
+				end
+				return oldInvoke(self, ...)
+			end)
+			sampleRF:Destroy()
 		end
 	end)
 end
@@ -213,16 +223,83 @@ end
 
 loadConfig()
 
-local oldGui = CoreGui:FindFirstChild("SpinachAutoFishUI")
-if oldGui then
-	oldGui:Destroy()
+local function resolveGuiParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" and not hui:IsA("ScreenGui") and not hui:IsDescendantOf(CoreGui) then
+			return hui
+		end
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GuiParent = resolveGuiParent()
+local huiInstance = nil
+if type(gethui) == "function" then
+	local ok, hui = pcall(gethui)
+	if ok and typeof(hui) == "Instance" then
+		huiInstance = hui
+	end
+end
+for _, container in ipairs({ GuiParent, huiInstance, CoreGui, LocalPlayer:FindFirstChild("PlayerGui") }) do
+	if typeof(container) == "Instance" then
+		pcall(function()
+			local old = container:FindFirstChild("SpinachAutoFishUI")
+			if old then
+				old:Destroy()
+			end
+		end)
+	end
 end
 
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "SpinachAutoFishUI"
 ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 999
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-ScreenGui.Parent = CoreGui
+local okParent = pcall(function()
+	ScreenGui.Parent = GuiParent
+end)
+if not okParent or not ScreenGui.Parent then
+	ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function makeDraggable(target, handle)
+	local dragging = false
+	local dragInput = nil
+	local dragStart = nil
+	local startPos = nil
+
+	table.insert(Connections, handle.InputBegan:Connect(function(input)
+		if State.Destroyed then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+			dragInput = input
+		end
+	end))
+
+	table.insert(Connections, UserInputService.InputChanged:Connect(function(input)
+		if not dragging or State.Destroyed then
+			return
+		end
+		if input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end))
+
+	table.insert(Connections, UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+			dragInput = nil
+		end
+	end))
+end
 
 local function addCorner(parent, radius)
 	local c = Instance.new("UICorner")
@@ -247,8 +324,29 @@ Main.Position = UDim2.new(0.03, 0, 0.08, 0)
 Main.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
 Main.BorderSizePixel = 0
 Main.Active = true
-Main.Draggable = true
 Main.Parent = ScreenGui
+
+local MainScale = Instance.new("UIScale")
+MainScale.Parent = Main
+local function updateMobileScale()
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		MainScale.Scale = 1
+		return
+	end
+	local vp = cam.ViewportSize
+	if vp.Y > 0 and vp.Y < 700 then
+		MainScale.Scale = math.clamp((vp.Y - 36) / 622, 0.55, 1)
+	elseif vp.X > 0 and vp.X < 460 then
+		MainScale.Scale = math.clamp((vp.X - 24) / 424, 0.55, 1)
+	else
+		MainScale.Scale = 1
+	end
+end
+updateMobileScale()
+if Workspace.CurrentCamera then
+	table.insert(Connections, Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateMobileScale))
+end
 addCorner(Main, 14)
 local MainStroke = addStroke(Main, Color3.fromRGB(64, 78, 96), 1.2)
 local MainStrokeGrad = Instance.new("UIGradient")
@@ -267,6 +365,7 @@ Header.BackgroundColor3 = Color3.fromRGB(20, 24, 32)
 Header.BorderSizePixel = 0
 Header.Parent = Main
 addCorner(Header, 14)
+makeDraggable(Main, Header)
 
 local HeaderBottomCover = Instance.new("Frame")
 HeaderBottomCover.Size = UDim2.new(1, 0, 0, 12)
@@ -372,10 +471,10 @@ MiniBtn.TextColor3 = Color3.fromRGB(235, 245, 240)
 MiniBtn.Text = "STREET HUB · ตกออโต้"
 MiniBtn.Visible = false
 MiniBtn.Active = true
-MiniBtn.Draggable = true
 MiniBtn.Parent = ScreenGui
 addCorner(MiniBtn, 9)
 addStroke(MiniBtn, Color3.fromRGB(68, 200, 125), 1.2)
+makeDraggable(MiniBtn, MiniBtn)
 
 -- Counter Full Page (ตัวนับการตก)
 local CounterPage = Instance.new("Frame")
@@ -1808,6 +1907,16 @@ table.insert(Connections, UserInputService.InputBegan:Connect(function(input)
 end))
 
 -- Background Anti-AFK (prevents 20-minute idle kick without rejoining)
+if type(getconnections) == "function" then
+	pcall(function()
+		for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
+			if type(conn.Disable) == "function" then
+				conn:Disable()
+			end
+		end
+	end)
+end
+
 table.insert(Connections, LocalPlayer.Idled:Connect(function()
 	if State.Destroyed then
 		return
